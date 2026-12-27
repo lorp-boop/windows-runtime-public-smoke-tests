@@ -1,0 +1,173 @@
+name: Public archive API smoke tests
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-archive-api-smoke.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: public-windows-archive-api-smoke
+  cancel-in-progress: false
+jobs:
+  admission:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Audit exact archive engines, then exercise benign fixture APIs
+        env:
+          npm_config_ignore_scripts: 'true'
+          npm_config_ignore_pnpmfile: 'true'
+          npm_config_registry: 'https://registry.npmjs.org/'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Incorrect runner' }
+          $tool = Join-Path $env:RUNNER_TEMP 'public-toolchain'
+          New-Item -ItemType Directory -Path $tool -ErrorAction Stop | Out-Null
+          $nodeZip = Join-Path $tool 'node.zip'
+          $pnpmTgz = Join-Path $tool 'pnpm.tgz'
+          Invoke-WebRequest -Uri 'https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip' -OutFile $nodeZip -MaximumRedirection 0 -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $nodeZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f') { throw 'Node archive integrity failure' }
+          Invoke-WebRequest -Uri 'https://registry.npmjs.org/pnpm/-/pnpm-11.28.5.tgz' -OutFile $pnpmTgz -MaximumRedirection 0 -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $pnpmTgz -Algorithm SHA256).Hash.ToLowerInvariant() -ne '1ef4e447a68713656064f3f174c0f44719960a043a3fe2299169d08cf1dbf8ee') { throw 'pnpm archive integrity failure' }
+          Expand-Archive -LiteralPath $nodeZip -DestinationPath $tool
+          $node = Join-Path $tool 'node-v24.22.3-win-x64\node.exe'
+          if ((Get-FileHash -LiteralPath $node -Algorithm SHA256).Hash.ToLowerInvariant() -ne '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6') { throw 'Node executable integrity failure' }
+          $entries = @(tar.exe -tf $pnpmTgz)
+          if ($LASTEXITCODE -ne 0 -or $entries.Count -lt 1) { throw 'pnpm archive listing failed' }
+          foreach ($entry in $entries) {
+            if ($entry -notmatch '^package/' -or ($entry -split '/') -contains '..' -or $entry -match '[:\\]') { throw 'Unexpected pnpm archive path' }
+          }
+          tar.exe -xzf $pnpmTgz -C $tool
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm archive extraction failed' }
+          $pnpm = Join-Path $tool 'package\bin\pnpm.cjs'
+          if ((& $node --version) -ne 'v24.22.3' -or $LASTEXITCODE -ne 0) { throw 'Node version mismatch' }
+          if ((& $node $pnpm --version) -ne '11.28.5' -or $LASTEXITCODE -ne 0) { throw 'pnpm version mismatch' }
+          Write-Host 'PASS: official pinned toolchain digests and versions.'
+          $results = [Collections.Generic.List[string]]::new()
+          foreach ($case in @(@{Name='tar';Version='8.1.12'},@{Name='yauzl';Version='3.4.0'})) {
+            $name = $case.Name
+            $version = $case.Version
+            $meta = Invoke-RestMethod -Uri "https://registry.npmjs.org/$name/$version" -MaximumRedirection 0 -TimeoutSec 30
+            if ($meta.name -ne $name -or $meta.version -ne $version -or $meta.deprecated -or $meta.dist.integrity -notmatch '^sha512-[A-Za-z0-9+/=]+$') { throw "Registry metadata gate failed: $name" }
+            $tarball = [uri]$meta.dist.tarball
+            if ($tarball.Scheme -ne 'https' -or $tarball.Host -ne 'registry.npmjs.org') { throw "Unapproved tarball origin: $name" }
+            $fixture = Join-Path $env:RUNNER_TEMP ("synthetic-admission-" + $name)
+            New-Item -ItemType Directory -Path $fixture -ErrorAction Stop | Out-Null
+            $manifest = @{name='synthetic-dependency-admission';version='1.0.0';private=$true;dependencies=@{$name=$version}}
+            [IO.File]::WriteAllText((Join-Path $fixture 'package.json'),($manifest | ConvertTo-Json -Depth 5),[Text.UTF8Encoding]::new($false))
+            Push-Location -LiteralPath $fixture
+            try {
+              & $node $pnpm --ignore-pnpmfile install --lockfile-only --no-frozen-lockfile --ignore-scripts --reporter=append-only
+              if ($LASTEXITCODE -ne 0) { throw "Lock resolution failed: $name" }
+              if (Test-Path -LiteralPath (Join-Path $fixture 'node_modules')) { throw 'Unexpected installation during lock-only resolution' }
+              $lock = Join-Path $fixture 'pnpm-lock.yaml'
+              $lockText = Get-Content -LiteralPath $lock -Raw -Encoding utf8
+              if (-not $lockText.Contains([string]$meta.dist.integrity)) { throw "Package lock does not contain verified SRI: $name" }
+              $report = (& $node $pnpm --ignore-pnpmfile audit --json) -join "`n" | ConvertFrom-Json -ErrorAction Stop
+              if ($null -eq $report.metadata.vulnerabilities) { throw 'Audit evidence missing' }
+              $counts = $report.metadata.vulnerabilities
+              Write-Host ("PACKAGE ADMISSION: {0}@{1}|license={2}|lockSHA256={3}|counts={4}" -f $name,$version,$meta.license,(Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash,($counts|ConvertTo-Json -Compress))
+              if ($counts.info -or $counts.low -or $counts.moderate -or $counts.high -or $counts.critical) {
+                $results.Add("$name BLOCKED: advisory evidence")
+                foreach ($entry in $report.advisories.PSObject.Properties) {
+                  $adv=$entry.Value
+                  Write-Host ("ADVISORY: {0}|{1}|{2}" -f $adv.module_name,$adv.severity,$adv.github_advisory_id)
+                }
+              } else {
+                $expected = if ($name -eq 'tar') { 'D5A7FADD868C85509555EB13DCF84C1EA5F0DC7BC287EFC8D1BE387400454626' } else { '6D8EDD1B9FB1E040174F444C3DDE939783A16A1BB5D2903B42580D0174307F6A' }
+                if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash -ne $expected) { throw "Previously audited lock changed: $name" }
+                # Only a synthetic package manifest with the verified exact lock. No upstream repository.
+                $store = Join-Path $fixture 'store'
+                & $node $pnpm --ignore-pnpmfile install --frozen-lockfile --ignore-scripts --store-dir $store --reporter=append-only
+                if ($LASTEXITCODE -ne 0) { throw "Frozen fixture install failed: $name" }
+                if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash -ne $expected) { throw "Lock changed on install: $name" }
+                $installed = Get-Content -LiteralPath (Join-Path $fixture "node_modules/$name/package.json") -Raw | ConvertFrom-Json
+                if ($installed.name -ne $name -or $installed.version -ne $version) { throw "Installed package mismatch: $name" }
+                $data = Join-Path $fixture 'data'
+                $output = Join-Path $fixture 'output'
+                New-Item -ItemType Directory -Path $data,$output | Out-Null
+                Set-Content -LiteralPath (Join-Path $data 'alpha.txt') -Value 'alpha' -NoNewline -Encoding utf8
+                Set-Content -LiteralPath (Join-Path $data 'beta.txt') -Value 'beta' -NoNewline -Encoding utf8
+                if ($name -eq 'tar') {
+                  $program = @'
+          import assert from 'node:assert/strict';
+          import { readFile } from 'node:fs/promises';
+          import { join } from 'node:path';
+          import { create, entries, extract, Parser } from 'tar';
+          const root = process.cwd();
+          const source = join(root, 'data');
+          const out = join(root, 'output');
+          const archive = join(out, 'fixture.tar');
+          await create({file: archive, cwd: source, strict: true}, ['alpha.txt','beta.txt']);
+          const observed = {};
+          for await (const entry of entries(await readFile(archive), {strict:true})) {
+            observed[entry.path] = await entry.text();
+          }
+          assert.deepEqual(observed, {'alpha.txt':'alpha','beta.txt':'beta'});
+          await extract({file:archive,cwd:out,strict:true});
+          assert.equal(await readFile(join(out,'alpha.txt'),'utf8'),'alpha');
+          assert.equal(await readFile(join(out,'beta.txt'),'utf8'),'beta');
+          const legacy = typeof Parser.prototype.on === 'function' && typeof Parser.prototype.end === 'function';
+          assert.equal(legacy,false,'Legacy stream style unexpectedly changed');
+          console.log('PASS TAR: create/extract/async entries; legacy stream interface absent.');
+          '@
+                } else {
+                  $zip = Join-Path $output 'fixture.zip'
+                  [IO.Compression.ZipFile]::CreateFromDirectory($data,$zip)
+                  $program = @'
+          import assert from 'node:assert/strict';
+          import { join } from 'node:path';
+          import yauzl from 'yauzl';
+          const archive=join(process.cwd(),'output','fixture.zip');
+          const zip=await new Promise((resolve,reject)=>yauzl.open(archive,{lazyEntries:true,validateEntrySizes:true,strictFileNames:true,autoClose:true},(error,value)=>error?reject(error):resolve(value)));
+          const observed={};
+          await new Promise((resolve,reject)=>{
+            zip.once('error',reject);zip.once('end',resolve);
+            zip.on('entry',entry=>{
+              if (!['alpha.txt','beta.txt'].includes(entry.fileName)) {zip.close();reject(new Error('Unexpected benign entry'));return;}
+              zip.openReadStream(entry,(error,stream)=>{
+                if(error){zip.close();reject(error);return;}
+                const chunks=[];
+                stream.on('data',chunk=>chunks.push(chunk));
+                stream.once('error',err=>{zip.close();reject(err);});
+                stream.once('end',()=>{observed[entry.fileName]=Buffer.concat(chunks).toString('utf8');zip.readEntry();});
+              });
+            });
+            zip.readEntry();
+          });
+          assert.deepEqual(observed,{'alpha.txt':'alpha','beta.txt':'beta'});
+          assert.equal(zip.entryCount,2);
+          console.log('PASS ZIP: lazy entry metadata, validated streams, benign callback and bytes.');
+          '@
+                }
+                $programFile = Join-Path $fixture 'contract.mjs'
+                [IO.File]::WriteAllText($programFile,$program,[Text.UTF8Encoding]::new($false))
+                # Additional Node filesystem/process restrictions are not a security sandbox.
+                # This uses a GitHub-hosted disposable runner, no checkout and no private data.
+                $psi = [Diagnostics.ProcessStartInfo]::new()
+                $psi.FileName = $node
+                $psi.WorkingDirectory = $fixture
+                $psi.UseShellExecute = $false
+                $psi.Environment.Clear()
+                $psi.Environment['SystemRoot'] = $env:SystemRoot
+                $psi.Environment['TEMP'] = $output
+                $psi.Environment['TMP'] = $output
+                $psi.ArgumentList.Add('--permission')
+                $psi.ArgumentList.Add("--allow-fs-read=$fixture")
+                $psi.ArgumentList.Add("--allow-fs-write=$output")
+                $psi.ArgumentList.Add($programFile)
+                $proc = [Diagnostics.Process]::Start($psi)
+                if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw "Fixture timed out: $name" }
+                if ($proc.ExitCode -ne 0) { throw "Public fixture API failed: $name" }
+                $results.Add("$name passed isolated benign API test")
+              }
+            } finally { Pop-Location }
+          }
+          foreach ($result in $results) { Write-Host $result }
+          if (@($results | Where-Object { $_ -match 'BLOCKED' }).Count -gt 0) { throw 'Isolated dependency admission not complete' }
+          Write-Host 'Isolated benign API tests passed. No upstream execution, no full compatibility or security claim.'
