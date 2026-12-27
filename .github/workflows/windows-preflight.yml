@@ -12,7 +12,7 @@ concurrency:
 jobs:
   preflight:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         shell: pwsh
@@ -113,3 +113,51 @@ jobs:
           $changes = @(git -C $repo status --porcelain --untracked-files=no)
           if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Tracked checkout drift' }
           Write-Host "PASS: $validated/13 public links materialized and tracked files clean. No code upstream executed."
+      - name: Verify pinned public toolchain and audit known dependency advisories
+        timeout-minutes: 10
+        env:
+          npm_config_ignore_scripts: 'true'
+          npm_config_ignore_pnpmfile: 'true'
+          npm_config_registry: 'https://registry.npmjs.org/'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = Join-Path $env:RUNNER_TEMP 'public-upstream'
+          $lock = Join-Path $repo 'pnpm-lock.yaml'
+          if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne '88b40220178458517c960c51cecaa731983d906430e1f2ea82c61036cf7425e0') { throw 'Public lock digest mismatch' }
+          $tool = Join-Path $env:RUNNER_TEMP 'public-toolchain'
+          New-Item -ItemType Directory -Path $tool -ErrorAction Stop | Out-Null
+          $nodeZip = Join-Path $tool 'node.zip'
+          $pnpmTgz = Join-Path $tool 'pnpm.tgz'
+          Invoke-WebRequest -Uri 'https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip' -OutFile $nodeZip -MaximumRedirection 0 -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $nodeZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f') { throw 'Node archive integrity failure' }
+          Invoke-WebRequest -Uri 'https://registry.npmjs.org/pnpm/-/pnpm-11.28.5.tgz' -OutFile $pnpmTgz -MaximumRedirection 0 -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $pnpmTgz -Algorithm SHA256).Hash.ToLowerInvariant() -ne '1ef4e447a68713656064f3f174c0f44719960a043a3fe2299169d08cf1dbf8ee') { throw 'pnpm archive integrity failure' }
+          Expand-Archive -LiteralPath $nodeZip -DestinationPath $tool
+          $node = Join-Path $tool 'node-v24.22.3-win-x64\node.exe'
+          if ((Get-FileHash -LiteralPath $node -Algorithm SHA256).Hash.ToLowerInvariant() -ne '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6') { throw 'Node executable integrity failure' }
+          $entries = @(tar.exe -tf $pnpmTgz)
+          if ($LASTEXITCODE -ne 0 -or $entries.Count -lt 1) { throw 'pnpm archive listing failed' }
+          foreach ($entry in $entries) {
+            if ($entry -notmatch '^package/' -or ($entry -split '/') -contains '..' -or $entry -match '[:\\]') { throw 'Unexpected pnpm archive path' }
+          }
+          tar.exe -xzf $pnpmTgz -C $tool
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm archive extraction failed' }
+          $pnpm = Join-Path $tool 'package\bin\pnpm.cjs'
+          if ((& $node --version) -ne 'v24.22.3' -or $LASTEXITCODE -ne 0) { throw 'Node version mismatch' }
+          if ((& $node $pnpm --version) -ne '11.28.5' -or $LASTEXITCODE -ne 0) { throw 'pnpm version mismatch' }
+          Write-Host 'PASS: public lock and official pinned toolchain digests and versions.'
+          Push-Location -LiteralPath $repo
+          try {
+            $audit = & $node $pnpm --ignore-pnpmfile audit --json
+            $auditExit = $LASTEXITCODE
+            $report = ($audit -join "`n") | ConvertFrom-Json -ErrorAction Stop
+            $counts = $report.metadata.vulnerabilities
+            if ($null -eq $counts) { throw 'Audit did not return verifiable vulnerability counts' }
+            Write-Host ('Public advisory counts: ' + ($counts | ConvertTo-Json -Compress))
+            Write-Host "Audit exit: $auditExit"
+            if ($auditExit -ne 0) { throw 'Audit requires review. No upstream scripts or dependencies executed.' }
+            Write-Host 'PASS: advisory query reported no blocking result; not a full security audit.'
+          } finally {
+            Pop-Location
+          }
