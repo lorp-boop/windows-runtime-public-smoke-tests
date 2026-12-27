@@ -1,0 +1,168 @@
+name: Public DOM and parser API smoke tests
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-dom-parser-smoke.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: public-windows-dom-parser-smoke
+  cancel-in-progress: false
+jobs:
+  admission:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Audit exact DOM/parser locks and exercise benign APIs
+        env:
+          npm_config_ignore_scripts: 'true'
+          npm_config_ignore_pnpmfile: 'true'
+          npm_config_registry: 'https://registry.npmjs.org/'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Incorrect runner' }
+          $tool = Join-Path $env:RUNNER_TEMP 'public-toolchain'
+          New-Item -ItemType Directory -Path $tool -ErrorAction Stop | Out-Null
+          $nodeZip = Join-Path $tool 'node.zip'
+          $pnpmTgz = Join-Path $tool 'pnpm.tgz'
+          Invoke-WebRequest -Uri 'https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip' -OutFile $nodeZip -MaximumRedirection 0 -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $nodeZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f') { throw 'Node archive integrity failure' }
+          Invoke-WebRequest -Uri 'https://registry.npmjs.org/pnpm/-/pnpm-11.28.5.tgz' -OutFile $pnpmTgz -MaximumRedirection 0 -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $pnpmTgz -Algorithm SHA256).Hash.ToLowerInvariant() -ne '1ef4e447a68713656064f3f174c0f44719960a043a3fe2299169d08cf1dbf8ee') { throw 'pnpm archive integrity failure' }
+          Expand-Archive -LiteralPath $nodeZip -DestinationPath $tool
+          $node = Join-Path $tool 'node-v24.22.3-win-x64\node.exe'
+          if ((Get-FileHash -LiteralPath $node -Algorithm SHA256).Hash.ToLowerInvariant() -ne '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6') { throw 'Node executable integrity failure' }
+          $entries = @(tar.exe -tf $pnpmTgz)
+          if ($LASTEXITCODE -ne 0 -or $entries.Count -lt 1) { throw 'pnpm archive listing failed' }
+          foreach ($entry in $entries) {
+            if ($entry -notmatch '^package/' -or ($entry -split '/') -contains '..' -or $entry -match '[:\\]') { throw 'Unexpected pnpm archive path' }
+          }
+          tar.exe -xzf $pnpmTgz -C $tool
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm archive extraction failed' }
+          $pnpm = Join-Path $tool 'package\bin\pnpm.cjs'
+          if ((& $node --version) -ne 'v24.22.3' -or $LASTEXITCODE -ne 0) { throw 'Node version mismatch' }
+          if ((& $node $pnpm --version) -ne '11.28.5' -or $LASTEXITCODE -ne 0) { throw 'pnpm version mismatch' }
+          Write-Host 'PASS: official pinned toolchain digests and versions.'
+          $results = [Collections.Generic.List[string]]::new()
+          $cases = @(
+            @{Name='dom';Deps=@{'happy-dom'='21.0.4'};Overrides=@{}},
+            @{Name='html-parser';Deps=@{'hast-util-raw'='9.2.2';'parse5'='8.1.1'};Overrides=@{'hast-util-raw>parse5'='8.1.1'}}
+          )
+          foreach ($case in $cases) {
+            $name=$case.Name
+            $fixture=Join-Path $env:RUNNER_TEMP ("synthetic-admission-" + $name)
+            New-Item -ItemType Directory -Path $fixture -ErrorAction Stop | Out-Null
+            $expectedIntegrities=@{}
+            foreach ($package in $case.Deps.Keys) {
+              $version=$case.Deps[$package]
+              $meta=Invoke-RestMethod -Uri "https://registry.npmjs.org/$package/$version" -MaximumRedirection 0 -TimeoutSec 30
+              if ($meta.name -ne $package -or $meta.version -ne $version -or $meta.deprecated -or $meta.dist.integrity -notmatch '^sha512-[A-Za-z0-9+/=]+$') { throw "Registry metadata gate failed: $package" }
+              $tarball=[uri]$meta.dist.tarball
+              if ($tarball.Scheme -ne 'https' -or $tarball.Host -ne 'registry.npmjs.org') { throw 'Unapproved tarball origin' }
+              $expectedIntegrities[$package]=[string]$meta.dist.integrity
+            }
+            $manifest=@{name='synthetic-dependency-admission';version='1.0.0';private=$true;dependencies=$case.Deps}
+            [IO.File]::WriteAllText((Join-Path $fixture 'package.json'),($manifest | ConvertTo-Json -Depth 6),[Text.UTF8Encoding]::new($false))
+            if ($case.Overrides.Count -gt 0) {
+              $yaml=@('overrides:') + @($case.Overrides.Keys | ForEach-Object {"  '$_': '$($case.Overrides[$_])'"})
+              [IO.File]::WriteAllText((Join-Path $fixture 'pnpm-workspace.yaml'),(($yaml -join "`n")+"`n"),[Text.UTF8Encoding]::new($false))
+            }
+            Push-Location -LiteralPath $fixture
+            try {
+              & $node $pnpm --ignore-pnpmfile install --lockfile-only --no-frozen-lockfile --ignore-scripts --reporter=append-only
+              if ($LASTEXITCODE -ne 0) { $results.Add("$name BLOCKED: lock resolution"); continue }
+              if (Test-Path -LiteralPath (Join-Path $fixture 'node_modules')) { throw 'Unexpected installation during lock-only resolution' }
+              $lock=Join-Path $fixture 'pnpm-lock.yaml'
+              $lockText=Get-Content -LiteralPath $lock -Raw -Encoding utf8
+              foreach ($package in $expectedIntegrities.Keys) {
+                if (-not $lockText.Contains($expectedIntegrities[$package])) { throw "Direct package lock SRI absent: $name/$package" }
+              }
+              $report=(& $node $pnpm --ignore-pnpmfile audit --json) -join "`n" | ConvertFrom-Json -ErrorAction Stop
+              if ($null -eq $report.metadata.vulnerabilities) { throw 'Audit evidence missing' }
+              $counts=$report.metadata.vulnerabilities
+              Write-Host ("FIXTURE ADMISSION: {0}|lockSHA256={1}|counts={2}" -f $name,(Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash,($counts|ConvertTo-Json -Compress))
+              if ($counts.info -or $counts.low -or $counts.moderate -or $counts.high -or $counts.critical) {
+                $results.Add("$name BLOCKED: advisory evidence")
+                foreach($entry in $report.advisories.PSObject.Properties) {
+                  $adv=$entry.Value
+                  Write-Host ("ADVISORY: {0}|{1}|{2}|{3}|{4}" -f $name,$adv.module_name,$adv.severity,$adv.github_advisory_id,$adv.patched_versions)
+                }
+              } else {
+                $expected = if ($name -eq 'dom') { 'E48C02BD7324D796ACF4BE6AD016AE9DD89936AF3A38C41650BFCD5BCEF0335A' } else { 'BAF6D76557D411AB8E86CA9314F4BE4AD5EADFD940A09087D66549FA144F6574' }
+                if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash -ne $expected) { throw "Previously audited lock changed: $name" }
+                $store = Join-Path $fixture 'store'
+                & $node $pnpm --ignore-pnpmfile install --frozen-lockfile --ignore-scripts --store-dir $store --reporter=append-only
+                if ($LASTEXITCODE -ne 0) { throw "Frozen fixture install failed: $name" }
+                if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash -ne $expected) { throw "Lock changed on install: $name" }
+                foreach ($package in $case.Deps.Keys) {
+                  $installed=Get-Content -LiteralPath (Join-Path $fixture "node_modules/$package/package.json") -Raw | ConvertFrom-Json
+                  if ($installed.name -ne $package -or $installed.version -ne $case.Deps[$package]) { throw "Installed package mismatch: $package" }
+                }
+                $output=Join-Path $fixture 'output'
+                New-Item -ItemType Directory -Path $output | Out-Null
+                if ($name -eq 'dom') {
+                  $program=@'
+          import assert from 'node:assert/strict';
+          import { Window } from 'happy-dom';
+          const window = new Window({ settings: { enableJavaScriptEvaluation:false,enableCSSFileLoading:false,enableIframePageLoading:false } });
+          try {
+            const document=window.document;
+            document.body.innerHTML='<main><p id="a">alpha</p><button>beta</button></main>';
+            assert.equal(document.querySelector('#a').textContent,'alpha');
+            const button=document.querySelector('button');
+            let calls=0;
+            button.addEventListener('click',()=>calls++);
+            button.dispatchEvent(new window.Event('click'));
+            assert.equal(calls,1);
+            const el=document.createElement('span');
+            el.textContent='gamma';
+            document.querySelector('main').appendChild(el);
+            assert.equal(document.querySelector('span').textContent,'gamma');
+            console.log('PASS DOM: benign parsing, selectors, mutation, event handling; evaluation disabled.');
+          } finally { window.close(); }
+          '@
+                } else {
+                  $program=@'
+          import assert from 'node:assert/strict';
+          import { parseFragment, serialize } from 'parse5';
+          import { raw } from 'hast-util-raw';
+          const html='<p>alpha <strong>beta</strong></p>';
+          const fragment=parseFragment(html);
+          assert.equal(serialize(fragment),html);
+          const tree=raw({type:'root',children:[{type:'raw',value:html}]});
+          assert.equal(tree.children[0].tagName,'p');
+          assert.equal(tree.children[0].children[1].tagName,'strong');
+          assert.equal(tree.children[0].children[1].children[0].value,'beta');
+          console.log('PASS HTML: benign parse/serialize and raw HAST conversion.');
+          '@
+                }
+                $programFile=Join-Path $fixture 'contract.mjs'
+                [IO.File]::WriteAllText($programFile,$program,[Text.UTF8Encoding]::new($false))
+                $psi=[Diagnostics.ProcessStartInfo]::new()
+                $psi.FileName=$node
+                $psi.WorkingDirectory=$fixture
+                $psi.UseShellExecute=$false
+                $psi.Environment.Clear()
+                $psi.Environment['SystemRoot']=$env:SystemRoot
+                $psi.Environment['TEMP']=$output
+                $psi.Environment['TMP']=$output
+                $psi.ArgumentList.Add('--permission')
+                $psi.ArgumentList.Add('--disallow-code-generation-from-strings')
+                $psi.ArgumentList.Add("--allow-fs-read=$fixture")
+                $psi.ArgumentList.Add("--allow-fs-write=$output")
+                $psi.ArgumentList.Add($programFile)
+                $proc=[Diagnostics.Process]::Start($psi)
+                if(-not $proc.WaitForExit(60000)){$proc.Kill();throw "Fixture timed out: $name"}
+                if($proc.ExitCode -ne 0){$results.Add("$name BLOCKED: API smoke failed");continue}
+                $results.Add("$name passed isolated benign API test")
+              }
+            } finally { Pop-Location }
+          }
+          foreach ($result in $results) { Write-Host $result }
+          if (@($results | Where-Object { $_ -match 'BLOCKED' }).Count -gt 0) { throw 'One or more isolated fixture admission gates blocked' }
+          Write-Host 'Isolated benign API tests passed. No upstream source or execution, no full compatibility claim.'
