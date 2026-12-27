@@ -236,12 +236,7 @@ jobs:
               foreach ($entry in $report.advisories.PSObject.Properties) {
                 $adv = $entry.Value
                 if ($adv.severity -notin @('high','critical')) { continue }
-                if ([string]$adv.module_name -notmatch '^(?:@[a-z0-9._-]+/)?[a-z0-9._-]+
-            Write-Host 'Candidate high/critical audit clear; no upstream code executed; compatibility and further security review not yet proven.'
-          } finally {
-            Pop-Location
-          }
-) { throw 'Unexpected public package name' }
+                if ([string]$adv.module_name -notmatch '^(?:@[a-z0-9._-]+/)?[a-z0-9._-]+$') { throw 'Unexpected public package name' }
                 [void]$affected.Add([string]$adv.module_name)
                 $versions = @($adv.findings | ForEach-Object { $_.version } | Sort-Object -Unique)
                 $paths = @($adv.findings | ForEach-Object { $_.paths } | Sort-Object -Unique)
