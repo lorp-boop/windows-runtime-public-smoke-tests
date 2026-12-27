@@ -50,7 +50,7 @@ jobs:
           Write-Host 'PASS: official pinned toolchain digests and versions.'
           $results = [Collections.Generic.List[string]]::new()
           $cases = @(
-            @{Name='docs-vite6';Deps=@{'vitepress'='1.6.4';'vitepress-plugin-mermaid'='2.0.17';'vite'='6.4.6';'mermaid'='11.17.2';'vue'='3.5.42';'katex'='0.18.11'};Overrides=@{'vitepress>vite'='6.4.6';'katex'='0.18.11'}}
+            @{Name='docs-vite6';Deps=@{'vitepress'='1.6.4';'vitepress-plugin-mermaid'='2.0.17';'vite'='6.4.6';'mermaid'='11.17.2';'vue'='3.5.42';'katex'='0.18.2'};Overrides=@{'vitepress>vite'='6.4.6';'katex'='0.18.2'}}
           )
           foreach ($case in $cases) {
             $name=$case.Name
