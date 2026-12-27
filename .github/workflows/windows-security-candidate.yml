@@ -1,0 +1,236 @@
+name: Public security candidate
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-security-candidate.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: public-windows-security-candidate
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Confirm hosted Windows runner and synthetic filesystem fixture
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+            throw 'Not an authorized GitHub-hosted Windows runner'
+          }
+          Write-Host "Runner: $env:RUNNER_OS $env:RUNNER_ARCH; hosted"
+          Write-Host "OS version: $([Environment]::OSVersion.Version)"
+          git --version
+          if ($LASTEXITCODE -ne 0) { throw 'Git unavailable' }
+          $fixture = Join-Path $env:RUNNER_TEMP 'public-smoke-fixture'
+          New-Item -ItemType Directory -Path $fixture -ErrorAction Stop | Out-Null
+          $target = Join-Path $fixture 'target.txt'
+          $link = Join-Path $fixture 'link.txt'
+          Set-Content -LiteralPath $target -Value 'synthetic-only' -Encoding utf8 -NoNewline
+          New-Item -ItemType SymbolicLink -Path $link -Target $target -ErrorAction Stop | Out-Null
+          if ((Get-Content -LiteralPath $link -Raw) -ne 'synthetic-only') { throw 'Synthetic link read failed' }
+          if (-not ((Get-Item -LiteralPath $link).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Expected actual symbolic link'
+          }
+          Write-Host 'PASS: synthetic file and symbolic link'
+      - name: Verify pinned public source without checkout or execution
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: 'NUL'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pin = 'a27af8b2726eccfcbdbffc1c79b5100248bb81bc'
+          $expectedTree = '432f09ce4b1e2da2c51a6e1c567bf2046d992018'
+          $repo = Join-Path $env:RUNNER_TEMP 'public-upstream'
+          git init --quiet $repo
+          if ($LASTEXITCODE -ne 0) { throw 'Init failed' }
+          git -C $repo remote add origin https://github.com/deepseek-ai/deepseek-harness.git
+          if ($LASTEXITCODE -ne 0) { throw 'Remote failed' }
+          git -C $repo fetch --quiet --depth=1 --no-tags origin $pin
+          if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
+          $actual = (git -C $repo rev-parse FETCH_HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $pin) { throw 'Commit mismatch' }
+          $tree = (git -C $repo rev-parse "$pin^{tree}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $expectedTree) { throw 'Tree mismatch' }
+          $entries = @(git -C $repo ls-tree -r $pin)
+          if ($LASTEXITCODE -ne 0) { throw 'Tree inventory failed' }
+          $links = @($entries | Where-Object { $_ -match '^120000 ' })
+          Write-Host "Observed tree entries: $($entries.Count); symbolic-link entries: $($links.Count)"
+          $regular = @($entries | Where-Object { $_ -match '^100(644|755) ' })
+          if ($regular.Count -ne 26549 -or $links.Count -ne 13 -or $entries.Count -ne 26562) { throw 'Inventory mismatch' }
+          foreach ($item in @('SAFETY.md', 'package.json', 'pnpm-lock.yaml')) {
+            git -C $repo cat-file -e "${pin}:$item"
+            if ($LASTEXITCODE -ne 0) { throw "Required public file missing: $item" }
+          }
+          Write-Host "PASS: public commit $actual, tree $tree, $($entries.Count) entries, $($links.Count) link entries"
+          Write-Host 'No upstream checkout, installation, execution, secret or private project data.'
+      - name: Materialize validated public checkout and verify native links
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: 'NUL'
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pin = 'a27af8b2726eccfcbdbffc1c79b5100248bb81bc'
+          $expectedTree = '432f09ce4b1e2da2c51a6e1c567bf2046d992018'
+          $repo = Join-Path $env:RUNNER_TEMP 'public-upstream'
+          $root = [IO.Path]::GetFullPath($repo).TrimEnd('\') + '\'
+          $tree = (git -C $repo rev-parse "$pin^{tree}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $expectedTree) { throw 'Tree mismatch' }
+          $paths = @(git -C $repo ls-tree -r --full-tree $pin | Where-Object { $_ -match '^120000 ' } | ForEach-Object { ($_ -split "`t",2)[1] })
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 13) { throw 'Link inventory mismatch' }
+          foreach ($p in $paths) {
+            if ([IO.Path]::IsPathRooted($p) -or $p -match '["\\:]' -or ($p -split '/') -contains '..') { throw 'Unsafe path encoding' }
+            $target = @(git -C $repo cat-file -p ("${pin}:" + $p))
+            if ($LASTEXITCODE -ne 0 -or $target.Count -ne 1 -or [string]::IsNullOrWhiteSpace($target[0])) { throw 'Invalid link target' }
+            $relative = $target[0]
+            if ([IO.Path]::IsPathRooted($relative) -or $relative -match '[:\\]') { throw 'External link target rejected' }
+            $physical = [IO.Path]::GetFullPath((Join-Path $repo $p))
+            $resolved = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetDirectoryName($physical)) $relative))
+            if (-not $physical.StartsWith($root,[StringComparison]::OrdinalIgnoreCase) -or -not $resolved.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) { throw 'Checkout path escapes fixture root' }
+          }
+          git -C $repo config core.symlinks true
+          if ($LASTEXITCODE -ne 0) { throw 'Git local symlink configuration failed' }
+          git -C $repo config core.longpaths true
+          if ($LASTEXITCODE -ne 0) { throw 'Git local path configuration failed' }
+          git -C $repo -c core.hooksPath=NUL checkout --quiet --detach --no-recurse-submodules $pin
+          if ($LASTEXITCODE -ne 0) { throw 'Public checkout failed' }
+          $validated = 0
+          foreach ($p in $paths) {
+            $entry = Get-Item -LiteralPath (Join-Path $repo $p) -Force -ErrorAction Stop
+            if ($entry.LinkType -ne 'SymbolicLink') { throw 'Expected actual symbolic link' }
+            $expected = ((git -C $repo cat-file -p ("${pin}:" + $p)) -replace '\\','/')
+            if ($LASTEXITCODE -ne 0 -or ($entry.Target -replace '\\','/') -ne $expected) { throw 'Native symbolic link target mismatch' }
+            $validated++
+          }
+          $changes = @(git -C $repo status --porcelain --untracked-files=no)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Tracked checkout drift' }
+          Write-Host "PASS: $validated/13 public links materialized and tracked files clean. No code upstream executed."
+      - name: Verify toolchain and resolve security candidate without installing
+        timeout-minutes: 25
+        env:
+          npm_config_ignore_scripts: 'true'
+          npm_config_ignore_pnpmfile: 'true'
+          npm_config_registry: 'https://registry.npmjs.org/'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = Join-Path $env:RUNNER_TEMP 'public-upstream'
+          $lock = Join-Path $repo 'pnpm-lock.yaml'
+          if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne '88b40220178458517c960c51cecaa731983d906430e1f2ea82c61036cf7425e0') { throw 'Public lock digest mismatch' }
+          $tool = Join-Path $env:RUNNER_TEMP 'public-toolchain'
+          New-Item -ItemType Directory -Path $tool -ErrorAction Stop | Out-Null
+          $nodeZip = Join-Path $tool 'node.zip'
+          $pnpmTgz = Join-Path $tool 'pnpm.tgz'
+          Invoke-WebRequest -Uri 'https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip' -OutFile $nodeZip -MaximumRedirection 0 -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $nodeZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f') { throw 'Node archive integrity failure' }
+          Invoke-WebRequest -Uri 'https://registry.npmjs.org/pnpm/-/pnpm-11.28.5.tgz' -OutFile $pnpmTgz -MaximumRedirection 0 -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $pnpmTgz -Algorithm SHA256).Hash.ToLowerInvariant() -ne '1ef4e447a68713656064f3f174c0f44719960a043a3fe2299169d08cf1dbf8ee') { throw 'pnpm archive integrity failure' }
+          Expand-Archive -LiteralPath $nodeZip -DestinationPath $tool
+          $node = Join-Path $tool 'node-v24.22.3-win-x64\node.exe'
+          if ((Get-FileHash -LiteralPath $node -Algorithm SHA256).Hash.ToLowerInvariant() -ne '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6') { throw 'Node executable integrity failure' }
+          $entries = @(tar.exe -tf $pnpmTgz)
+          if ($LASTEXITCODE -ne 0 -or $entries.Count -lt 1) { throw 'pnpm archive listing failed' }
+          foreach ($entry in $entries) {
+            if ($entry -notmatch '^package/' -or ($entry -split '/') -contains '..' -or $entry -match '[:\\]') { throw 'Unexpected pnpm archive path' }
+          }
+          tar.exe -xzf $pnpmTgz -C $tool
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm archive extraction failed' }
+          $pnpm = Join-Path $tool 'package\bin\pnpm.cjs'
+          if ((& $node --version) -ne 'v24.22.3' -or $LASTEXITCODE -ne 0) { throw 'Node version mismatch' }
+          if ((& $node $pnpm --version) -ne '11.28.5' -or $LASTEXITCODE -ne 0) { throw 'pnpm version mismatch' }
+          Write-Host 'PASS: public lock and official pinned toolchain digests and versions.'
+          Push-Location -LiteralPath $repo
+          try {
+            $baseline = (& $node $pnpm --ignore-pnpmfile audit --json) -join "`n" | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $baseline.metadata.vulnerabilities -or $null -eq $baseline.advisories) { throw 'Baseline advisory evidence unavailable' }
+            Write-Host ('Baseline advisory counts: ' + ($baseline.metadata.vulnerabilities | ConvertTo-Json -Compress))
+            $plan = @{}
+            $unresolved = [Collections.Generic.List[string]]::new()
+            foreach ($entry in $baseline.advisories.PSObject.Properties) {
+              $adv = $entry.Value
+              if ($adv.severity -notin @('high','critical')) { continue }
+              $name = [string]$adv.module_name
+              if ($name -notmatch '^(?:@[a-z0-9._-]+/)?[a-z0-9._-]+$') { throw 'Invalid package name in public advisory' }
+              $findings = @($adv.findings | Where-Object { $_ -and $_.version })
+              if ($findings.Count -eq 0) {
+                $unresolved.Add("$name|$($adv.github_advisory_id)|missing version evidence")
+                continue
+              }
+              foreach ($finding in $findings) {
+                $version = [string]$finding.version
+                if ($version -notmatch '^\d+\.\d+\.\d+$') {
+                  $unresolved.Add("$name|$version|non-simple version")
+                  continue
+                }
+                $key = "$name@$version"
+                if (-not $plan.ContainsKey($key)) { $plan[$key]=[pscustomobject]@{Name=$name;Current=$version;Target=$null;Blocked=$false} }
+                $match = [regex]::Match([string]$adv.patched_versions,'^>=\s*(\d+\.\d+\.\d+)$')
+                if (-not $match.Success) {
+                  $plan[$key].Blocked=$true
+                  $unresolved.Add("$key|$($adv.github_advisory_id)|no simple published fix")
+                  continue
+                }
+                $target = [version]$match.Groups[1].Value
+                $current = [version]$version
+                if ($target.Major -ne $current.Major -or $target -le $current) {
+                  $plan[$key].Blocked=$true
+                  $unresolved.Add("$key|$($adv.github_advisory_id)|major or incompatible range requires separate review")
+                  continue
+                }
+                if ($null -eq $plan[$key].Target -or $target -gt [version]$plan[$key].Target) { $plan[$key].Target=$target.ToString() }
+              }
+            }
+            $lines = [Collections.Generic.List[string]]::new()
+            $workspace = Join-Path $repo 'pnpm-workspace.yaml'
+            $original = Get-Content -LiteralPath $workspace -Raw -Encoding utf8
+            foreach ($key in @($plan.Keys | Sort-Object)) {
+              $row = $plan[$key]
+              if ($row.Blocked -or $null -eq $row.Target) { continue }
+              $target = [string]$row.Target
+              $escaped = [uri]::EscapeDataString($row.Name)
+              $meta = Invoke-RestMethod -Uri "https://registry.npmjs.org/$escaped/$target" -MaximumRedirection 0 -TimeoutSec 30
+              if ($meta.name -ne $row.Name -or $meta.version -ne $target -or $meta.deprecated -or $meta.dist.integrity -notmatch '^sha512-[A-Za-z0-9+/=]+$') { throw "Registry metadata gate failed: $key" }
+              $tar = [uri]$meta.dist.tarball
+              if ($tar.Scheme -ne 'https' -or $tar.Host -ne 'registry.npmjs.org') { throw "Unapproved tarball origin: $key" }
+              if ($original -match ("(?m)^\s*['" + [char]34 + "]?" + [regex]::Escape($key) + "['" + [char]34 + "]?\s*:")) {
+                $unresolved.Add("$key|existing exact override requires review")
+                continue
+              }
+              $lines.Add("  '$key': '$target'")
+              Write-Host "Candidate same-major, registry metadata verified: $key -> $target"
+            }
+            Write-Host "Candidate override count: $($lines.Count)"
+            foreach ($item in $unresolved) { Write-Host "REVIEW: $item" }
+            if ($lines.Count -eq 0) { throw 'No accepted candidate overrides; no changes made' }
+            $marker = [regex]::new('(?m)^overrides:\s*\r?$')
+            if ($marker.Matches($original).Count -ne 1) { throw 'Overrides section not unambiguous' }
+            $changed = $marker.Replace($original,('overrides:' + "`n" + ($lines -join "`n")),1)
+            [IO.File]::WriteAllText($workspace,$changed,[Text.UTF8Encoding]::new($false))
+            if ((Get-Content -LiteralPath $workspace -Raw) -ne $changed) { throw 'Candidate override write verification failed' }
+            # Resolve metadata only; preserve existing release-age, trust, and integrity policy.
+            $env:npm_config_ignore_scripts='true'
+            $env:npm_config_ignore_pnpmfile='true'
+            & $node $pnpm --ignore-pnpmfile install --lockfile-only --no-frozen-lockfile --ignore-scripts --ignore-pnpmfile --reporter=append-only
+            if ($LASTEXITCODE -ne 0) { throw 'Candidate lock-only resolution failed; no bypass applied' }
+            $diff = @(git -C $repo diff --name-only)
+            if ($LASTEXITCODE -ne 0 -or @($diff | Where-Object { $_ -notin @('pnpm-workspace.yaml','pnpm-lock.yaml') }).Count -ne 0) { throw 'Unexpected candidate source changes' }
+            if (Test-Path -LiteralPath (Join-Path $repo 'node_modules')) { throw 'Unexpected installation during lock-only resolution' }
+            Write-Host ("Candidate lock digest: " + (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash)
+            $allAfter = (& $node $pnpm --ignore-pnpmfile audit --json) -join "`n" | ConvertFrom-Json -ErrorAction Stop
+            $prodAfter = (& $node $pnpm --ignore-pnpmfile audit --prod --json) -join "`n" | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $allAfter.metadata.vulnerabilities -or $null -eq $prodAfter.metadata.vulnerabilities) { throw 'Candidate advisory evidence unavailable' }
+            Write-Host ('Candidate all counts: ' + ($allAfter.metadata.vulnerabilities | ConvertTo-Json -Compress))
+            Write-Host ('Candidate production counts: ' + ($prodAfter.metadata.vulnerabilities | ConvertTo-Json -Compress))
+            if ($allAfter.metadata.vulnerabilities.critical -or $allAfter.metadata.vulnerabilities.high -or $prodAfter.metadata.vulnerabilities.critical -or $prodAfter.metadata.vulnerabilities.high) { throw 'Residual high or critical findings; runtime remains blocked' }
+            Write-Host 'Candidate high/critical audit clear; no upstream code executed; compatibility and further security review not yet proven.'
+          } finally {
+            Pop-Location
+          }
