@@ -229,6 +229,42 @@ jobs:
             if ($null -eq $allAfter.metadata.vulnerabilities -or $null -eq $prodAfter.metadata.vulnerabilities) { throw 'Candidate advisory evidence unavailable' }
             Write-Host ('Candidate all counts: ' + ($allAfter.metadata.vulnerabilities | ConvertTo-Json -Compress))
             Write-Host ('Candidate production counts: ' + ($prodAfter.metadata.vulnerabilities | ConvertTo-Json -Compress))
+            # Static evidence only: report exact remaining advisories and public dependency paths.
+            $affected = [Collections.Generic.HashSet[string]]::new()
+            foreach ($scope in @('all','production')) {
+              $report = if ($scope -eq 'all') { $allAfter } else { $prodAfter }
+              foreach ($entry in $report.advisories.PSObject.Properties) {
+                $adv = $entry.Value
+                if ($adv.severity -notin @('high','critical')) { continue }
+                if ([string]$adv.module_name -notmatch '^(?:@[a-z0-9._-]+/)?[a-z0-9._-]+
+            Write-Host 'Candidate high/critical audit clear; no upstream code executed; compatibility and further security review not yet proven.'
+          } finally {
+            Pop-Location
+          }
+) { throw 'Unexpected public package name' }
+                [void]$affected.Add([string]$adv.module_name)
+                $versions = @($adv.findings | ForEach-Object { $_.version } | Sort-Object -Unique)
+                $paths = @($adv.findings | ForEach-Object { $_.paths } | Sort-Object -Unique)
+                Write-Host ("RESIDUAL: {0}|{1}|{2}|{3}|affected={4}|fix={5}|paths={6}" -f $scope,$adv.severity,$adv.module_name,$adv.github_advisory_id,($versions -join ','),$adv.patched_versions,$paths.Count)
+                foreach ($path in @($paths | Select-Object -First 4)) {
+                  Write-Host ("PUBLIC DEPENDENCY PATH: " + $path)
+                }
+              }
+            }
+            $manifests = @(git -C $repo ls-files -- 'package.json' '*/package.json')
+            if ($LASTEXITCODE -ne 0) { throw 'Public manifest inventory failed' }
+            foreach ($manifest in $manifests) {
+              $file = Join-Path $repo $manifest
+              try { $json = Get-Content -LiteralPath $file -Raw -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+              foreach ($section in @('dependencies','devDependencies','optionalDependencies','peerDependencies')) {
+                if ($null -eq $json.$section) { continue }
+                foreach ($dep in $json.$section.PSObject.Properties) {
+                  if ($affected.Contains($dep.Name)) {
+                    Write-Host ("DIRECT PUBLIC REFERENCE: {0}|{1}|{2}|{3}" -f $manifest,$section,$dep.Name,$dep.Value)
+                  }
+                }
+              }
+            }
             if ($allAfter.metadata.vulnerabilities.critical -or $allAfter.metadata.vulnerabilities.high -or $prodAfter.metadata.vulnerabilities.critical -or $prodAfter.metadata.vulnerabilities.high) { throw 'Residual high or critical findings; runtime remains blocked' }
             Write-Host 'Candidate high/critical audit clear; no upstream code executed; compatibility and further security review not yet proven.'
           } finally {
