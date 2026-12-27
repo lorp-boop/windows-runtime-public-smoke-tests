@@ -62,7 +62,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Tree inventory failed' }
           $links = @($entries | Where-Object { $_ -match '^120000 ' })
           Write-Host "Observed tree entries: $($entries.Count); symbolic-link entries: $($links.Count)"
-          if ($entries.Count -ne 26549 -or $links.Count -ne 13) { throw 'Inventory mismatch' }
+          $regular = @($entries | Where-Object { $_ -match '^100(644|755) ' })
+          if ($regular.Count -ne 26549 -or $links.Count -ne 13 -or $entries.Count -ne 26562) { throw 'Inventory mismatch' }
           foreach ($item in @('SAFETY.md', 'package.json', 'pnpm-lock.yaml')) {
             git -C $repo cat-file -e "${pin}:$item"
             if ($LASTEXITCODE -ne 0) { throw "Required public file missing: $item" }
