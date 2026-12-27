@@ -1,0 +1,65 @@
+name: Public Windows filesystem semantics smoke
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-filesystem-semantics.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: public-windows-fs-semantics
+  cancel-in-progress: false
+jobs:
+  synthetic:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Observe filesystem names and staged publication using invented files only
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Incorrect runner' }
+          $parent = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $base = [IO.Path]::GetFullPath((Join-Path $parent 'public-synthetic-fs-semantics'))
+          if (-not $base.StartsWith($parent.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $base)) { throw 'Unexpected fixture root' }
+          New-Item -ItemType Directory -Path $base | Out-Null
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $nfc = 'caf' + [char]0x00E9 + '.txt'
+          $nfd = 'cafe' + [char]0x0301 + '.txt'
+          $p1 = Join-Path $base $nfc
+          $p2 = Join-Path $base $nfd
+          [IO.File]::WriteAllText($p1,'alpha',$utf8)
+          $same = [IO.File]::Exists($p2)
+          if (-not $same) { [IO.File]::WriteAllText($p2,'beta',$utf8) }
+          if ([IO.File]::ReadAllText($p1) -ne 'alpha') { throw 'Unexpected normalized fixture content' }
+          if (-not $same -and [IO.File]::ReadAllText($p2) -ne 'beta') { throw 'Unexpected decomposed fixture content' }
+          Write-Host ("OBSERVED Unicode normalization aliases={0}; names retained={1}" -f $same,@(Get-ChildItem -LiteralPath $base -File).Count)
+          $case = Join-Path $base 'CaseProbe.txt'
+          [IO.File]::WriteAllText($case,'case fixture',$utf8)
+          $caseAlias = [IO.File]::Exists((Join-Path $base 'caseprobe.txt'))
+          Write-Host ("OBSERVED case alias={0}" -f $caseAlias)
+          $mode = Join-Path $base 'attribute.txt'
+          [IO.File]::WriteAllText($mode,'attribute fixture',$utf8)
+          $attrs = [IO.File]::GetAttributes($mode)
+          [IO.File]::SetAttributes($mode,($attrs -bor [IO.FileAttributes]::ReadOnly))
+          $actual = [IO.File]::GetAttributes($mode)
+          if (-not ($actual -band [IO.FileAttributes]::ReadOnly)) { throw 'Read-only attribute not observed' }
+          [IO.File]::SetAttributes($mode,$attrs)
+          Write-Host 'PASS ordinary file ReadOnly flag and restoration (not POSIX mode equivalence).'
+          $staging = [IO.Path]::GetFullPath((Join-Path $base 'stage'))
+          $published = [IO.Path]::GetFullPath((Join-Path $base 'published'))
+          foreach ($dir in @($staging,$published)) {
+            if (-not $dir.StartsWith($base + '\',[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $dir)) { throw 'Unexpected stage destination' }
+          }
+          New-Item -ItemType Directory -Path $staging | Out-Null
+          [IO.File]::WriteAllText((Join-Path $staging 'one.txt'),'first',$utf8)
+          [IO.File]::WriteAllText((Join-Path $staging 'two.txt'),'second',$utf8)
+          $before = @(Get-ChildItem -LiteralPath $staging -File | Sort-Object Name | ForEach-Object { "$($_.Name):$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" })
+          if ($before.Count -ne 2 -or (Test-Path -LiteralPath $published)) { throw 'Fixture stage mismatch' }
+          [IO.Directory]::Move($staging,$published)
+          $after = @(Get-ChildItem -LiteralPath $published -File | Sort-Object Name | ForEach-Object { "$($_.Name):$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" })
+          if ((Compare-Object $before $after) -or (Test-Path -LiteralPath $staging)) { throw 'Published fixture read-back mismatch' }
+          Write-Host 'PASS same-volume staged directory move and exact file read-back; no claim of crash atomicity.'
+          Write-Host 'Synthetic filesystem observations only. No project code, credentials, upstream, safety-boundary or Windows Home equivalence.'
