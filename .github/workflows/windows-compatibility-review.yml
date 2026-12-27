@@ -1,0 +1,111 @@
+name: Public dependency compatibility review
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-compatibility-review.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: public-windows-compatibility-review
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Confirm hosted Windows runner and synthetic filesystem fixture
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+            throw 'Not an authorized GitHub-hosted Windows runner'
+          }
+          Write-Host "Runner: $env:RUNNER_OS $env:RUNNER_ARCH; hosted"
+          Write-Host "OS version: $([Environment]::OSVersion.Version)"
+          git --version
+          if ($LASTEXITCODE -ne 0) { throw 'Git unavailable' }
+          $fixture = Join-Path $env:RUNNER_TEMP 'public-smoke-fixture'
+          New-Item -ItemType Directory -Path $fixture -ErrorAction Stop | Out-Null
+          $target = Join-Path $fixture 'target.txt'
+          $link = Join-Path $fixture 'link.txt'
+          Set-Content -LiteralPath $target -Value 'synthetic-only' -Encoding utf8 -NoNewline
+          New-Item -ItemType SymbolicLink -Path $link -Target $target -ErrorAction Stop | Out-Null
+          if ((Get-Content -LiteralPath $link -Raw) -ne 'synthetic-only') { throw 'Synthetic link read failed' }
+          if (-not ((Get-Item -LiteralPath $link).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Expected actual symbolic link'
+          }
+          Write-Host 'PASS: synthetic file and symbolic link'
+      - name: Verify pinned public source without checkout or execution
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: 'NUL'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pin = 'a27af8b2726eccfcbdbffc1c79b5100248bb81bc'
+          $expectedTree = '432f09ce4b1e2da2c51a6e1c567bf2046d992018'
+          $repo = Join-Path $env:RUNNER_TEMP 'public-upstream'
+          git init --quiet $repo
+          if ($LASTEXITCODE -ne 0) { throw 'Init failed' }
+          git -C $repo remote add origin https://github.com/deepseek-ai/deepseek-harness.git
+          if ($LASTEXITCODE -ne 0) { throw 'Remote failed' }
+          git -C $repo fetch --quiet --depth=1 --no-tags origin $pin
+          if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
+          $actual = (git -C $repo rev-parse FETCH_HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $pin) { throw 'Commit mismatch' }
+          $tree = (git -C $repo rev-parse "$pin^{tree}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $expectedTree) { throw 'Tree mismatch' }
+          $entries = @(git -C $repo ls-tree -r $pin)
+          if ($LASTEXITCODE -ne 0) { throw 'Tree inventory failed' }
+          $links = @($entries | Where-Object { $_ -match '^120000 ' })
+          Write-Host "Observed tree entries: $($entries.Count); symbolic-link entries: $($links.Count)"
+          $regular = @($entries | Where-Object { $_ -match '^100(644|755) ' })
+          if ($regular.Count -ne 26549 -or $links.Count -ne 13 -or $entries.Count -ne 26562) { throw 'Inventory mismatch' }
+          foreach ($item in @('SAFETY.md', 'package.json', 'pnpm-lock.yaml')) {
+            git -C $repo cat-file -e "${pin}:$item"
+            if ($LASTEXITCODE -ne 0) { throw "Required public file missing: $item" }
+          }
+          Write-Host "PASS: public commit $actual, tree $tree, $($entries.Count) entries, $($links.Count) link entries"
+          Write-Host 'No upstream checkout, installation, execution, secret or private project data.'
+
+      - name: Review official package metadata and public call sites only
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = Join-Path $env:RUNNER_TEMP 'public-upstream'
+          $pin = 'a27af8b2726eccfcbdbffc1c79b5100248bb81bc'
+          $requests = @(
+            'vite/6.4.6','vitepress/1.6.4','vitepress/latest','vitepress-plugin-mermaid/2.0.17',
+            'tar/8.0.2','tar/7.5.24','happy-dom/21.0.4',
+            'parse5/8.1.1','hast-util-raw/9.1.1','hast-util-raw/latest',
+            '@electron-internal/extract-zip/latest','extract-zip/2.0.1',
+            '@keep-lts/extract-zip/latest','@yao-pkg/pkg/latest','app-builder-lib/26.17.0','vitest/latest','node-gyp/latest'
+          )
+          $wanted = @('vite','vitepress','tar','happy-dom','parse5','extract-zip','@electron-internal/extract-zip','@vitejs/plugin-vue','vitest','node-gyp','hast-util-raw')
+          foreach ($request in $requests) {
+            $cut = $request.LastIndexOf('/')
+            $name = $request.Substring(0,$cut)
+            $version = $request.Substring($cut+1)
+            $escaped = [uri]::EscapeDataString($name)
+            try { $meta = Invoke-RestMethod -Uri "https://registry.npmjs.org/$escaped/$version" -MaximumRedirection 0 -TimeoutSec 20 }
+            catch { Write-Host "METADATA UNAVAILABLE: $request"; continue }
+            if ($meta.name -ne $name -or ($version -ne 'latest' -and $meta.version -ne $version)) { throw 'Registry name/version mismatch' }
+            $tarball = [uri]$meta.dist.tarball
+            if ($tarball.Scheme -ne 'https' -or $tarball.Host -ne 'registry.npmjs.org' -or $meta.dist.integrity -notmatch '^sha512-[A-Za-z0-9+/=]+$') { throw 'Metadata integrity or origin missing' }
+            Write-Host ("PACKAGE METADATA: {0}|{1}|license={2}|node={3}|deprecated={4}|repository={5}" -f $meta.name,$meta.version,$meta.license,$meta.engines.node,[bool]$meta.deprecated,$meta.repository.url)
+            foreach ($kind in @('dependencies','peerDependencies','optionalDependencies')) {
+              if ($null -eq $meta.$kind) { continue }
+              foreach ($dep in $meta.$kind.PSObject.Properties) {
+                if ($dep.Name -in $wanted) { Write-Host ("PACKAGE REQUIREMENT: {0}@{1}|{2}|{3}|{4}" -f $meta.name,$meta.version,$kind,$dep.Name,$dep.Value) }
+              }
+            }
+          }
+          $paths = @(git -C $repo grep -l -F -e 'extract-zip' $pin -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs')
+          if ($LASTEXITCODE -gt 1) { throw 'Public call site discovery failed' }
+          foreach ($path in $paths) { Write-Host ("PUBLIC ZIP CALLSITE: " + $path) }
+          $paths = @(git -C $repo grep -l -E -e "from ['`"]tar['`"]" -e "require\(['`"]tar['`"]" $pin -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs')
+          if ($LASTEXITCODE -gt 1) { throw 'Public archive call site discovery failed' }
+          foreach ($path in $paths) { Write-Host ("PUBLIC TAR CALLSITE: " + $path) }
+          Write-Host 'Metadata review only. No package tarballs fetched, no source checkout, install or upstream execution.'
