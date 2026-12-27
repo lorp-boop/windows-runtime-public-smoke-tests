@@ -188,6 +188,15 @@ jobs:
                 if ($null -eq $plan[$key].Target -or $target -gt [version]$plan[$key].Target) { $plan[$key].Target=$target.ToString() }
               }
             }
+            # Explicit same-major parent upgrade: published 9.2.2 declares parse5 ^8.1.0.
+            # Resolve exact patched parse5 under that updated parent, not a global forced major override.
+            $plan['hast-util-raw@9.1.1']=[pscustomobject]@{Name='hast-util-raw';Current='9.1.1';Target='9.2.2';Blocked=$false}
+            $hastMeta = Invoke-RestMethod -Uri 'https://registry.npmjs.org/hast-util-raw/9.2.2' -MaximumRedirection 0 -TimeoutSec 30
+            if ($hastMeta.name -ne 'hast-util-raw' -or $hastMeta.version -ne '9.2.2' -or $hastMeta.dependencies.parse5 -ne '^8.1.0') { throw 'Parent metadata changed; no resolution attempted' }
+            $parseMeta = Invoke-RestMethod -Uri 'https://registry.npmjs.org/parse5/8.1.1' -MaximumRedirection 0 -TimeoutSec 30
+            if ($parseMeta.name -ne 'parse5' -or $parseMeta.version -ne '8.1.1' -or $parseMeta.deprecated -or $parseMeta.dist.integrity -notmatch '^sha512-[A-Za-z0-9+/=]+$') { throw 'Parser metadata gate failed' }
+            $parseUri = [uri]$parseMeta.dist.tarball
+            if ($parseUri.Scheme -ne 'https' -or $parseUri.Host -ne 'registry.npmjs.org') { throw 'Parser origin mismatch' }
             $lines = [Collections.Generic.List[string]]::new()
             $workspace = Join-Path $repo 'pnpm-workspace.yaml'
             $original = Get-Content -LiteralPath $workspace -Raw -Encoding utf8
@@ -207,6 +216,7 @@ jobs:
               $lines.Add("  '$key': '$target'")
               Write-Host "Candidate same-major, registry metadata verified: $key -> $target"
             }
+            $lines.Add("  'hast-util-raw@9.2.2>parse5': '8.1.1'")
             Write-Host "Candidate override count: $($lines.Count)"
             foreach ($item in $unresolved) { Write-Host "REVIEW: $item" }
             if ($lines.Count -eq 0) { throw 'No accepted candidate overrides; no changes made' }
