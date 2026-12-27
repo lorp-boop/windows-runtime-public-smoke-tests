@@ -197,6 +197,11 @@ jobs:
             if ($parseMeta.name -ne 'parse5' -or $parseMeta.version -ne '8.1.1' -or $parseMeta.deprecated -or $parseMeta.dist.integrity -notmatch '^sha512-[A-Za-z0-9+/=]+$') { throw 'Parser metadata gate failed' }
             $parseUri = [uri]$parseMeta.dist.tarball
             if ($parseUri.Scheme -ne 'https' -or $parseUri.Host -ne 'registry.npmjs.org') { throw 'Parser origin mismatch' }
+            # Explicit, temporary major-version candidates approved for compatibility review.
+            # Resolving the lock is not approval to execute, nor proof of compatibility.
+            $plan['tar@7.5.22']=[pscustomobject]@{Name='tar';Current='7.5.22';Target='8.1.12';Blocked=$false}
+            $plan['happy-dom@20.11.6']=[pscustomobject]@{Name='happy-dom';Current='20.11.6';Target='21.0.4';Blocked=$false}
+            $plan['vite@5.4.21']=[pscustomobject]@{Name='vite';Current='5.4.21';Target='6.4.6';Blocked=$false}
             $lines = [Collections.Generic.List[string]]::new()
             $workspace = Join-Path $repo 'pnpm-workspace.yaml'
             $original = Get-Content -LiteralPath $workspace -Raw -Encoding utf8
@@ -214,7 +219,7 @@ jobs:
                 continue
               }
               $lines.Add("  '$key': '$target'")
-              Write-Host "Candidate same-major, registry metadata verified: $key -> $target"
+              Write-Host "Candidate registry metadata verified: $key -> $target"
             }
             $lines.Add("  'hast-util-raw@9.2.2>parse5': '8.1.1'")
             Write-Host "Candidate override count: $($lines.Count)"
