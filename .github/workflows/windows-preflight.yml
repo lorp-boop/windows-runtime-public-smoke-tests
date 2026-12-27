@@ -154,9 +154,41 @@ jobs:
             $report = ($audit -join "`n") | ConvertFrom-Json -ErrorAction Stop
             $counts = $report.metadata.vulnerabilities
             if ($null -eq $counts) { throw 'Audit did not return verifiable vulnerability counts' }
-            Write-Host ('Public advisory counts: ' + ($counts | ConvertTo-Json -Compress))
+            Write-Host ('Public advisory counts (all): ' + ($counts | ConvertTo-Json -Compress))
             Write-Host "Audit exit: $auditExit"
-            if ($auditExit -ne 0) { throw 'Audit requires review. No upstream scripts or dependencies executed.' }
+            function Write-PublicHighAdvisories($doc, $scope) {
+              Write-Host "$scope advisory keys: $($doc.PSObject.Properties.Name -join ',')"
+              if ($null -ne $doc.advisories) {
+                foreach ($entry in $doc.advisories.PSObject.Properties) {
+                  $advisory = $entry.Value
+                  if ($advisory.severity -notin @('high','critical')) { continue }
+                  $safe = [ordered]@{
+                    package = $advisory.module_name
+                    severity = $advisory.severity
+                    vulnerable = $advisory.vulnerable_versions
+                    patched = $advisory.patched_versions
+                    ghsa = $advisory.github_advisory_id
+                  }
+                  Write-Host ($safe | ConvertTo-Json -Compress)
+                }
+              } elseif ($null -ne $doc.vulnerabilities) {
+                foreach ($entry in $doc.vulnerabilities.PSObject.Properties) {
+                  $advisory = $entry.Value
+                  if ($advisory.severity -notin @('high','critical')) { continue }
+                  $safe = [ordered]@{package = $entry.Name; severity = $advisory.severity; vulnerable = $advisory.range; direct = $advisory.isDirect}
+                  Write-Host ($safe | ConvertTo-Json -Compress)
+                }
+              }
+            }
+            Write-PublicHighAdvisories $report 'All'
+            $prod = & $node $pnpm --ignore-pnpmfile audit --prod --json
+            $prodExit = $LASTEXITCODE
+            $prodReport = ($prod -join "`n") | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $prodReport.metadata.vulnerabilities) { throw 'Production-only advisory result unverifiable' }
+            Write-Host ('Public advisory counts (production-only): ' + ($prodReport.metadata.vulnerabilities | ConvertTo-Json -Compress))
+            Write-PublicHighAdvisories $prodReport 'Production-only'
+            Write-Host "Production-only audit exit: $prodExit"
+            if ($auditExit -ne 0 -or $prodExit -ne 0) { throw 'Audit requires review. No upstream scripts or dependencies executed.' }
             Write-Host 'PASS: advisory query reported no blocking result; not a full security audit.'
           } finally {
             Pop-Location
