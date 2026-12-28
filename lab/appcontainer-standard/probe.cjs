@@ -78,6 +78,7 @@ async function main(){
  checks.compatibilitySlot=compatibilityResult.slot;
  checks.ownedStdio=compatibilityResult.ownedStdio;
  checks.junctionProbe=compatibilityResult.junctionProbe;
+ checks.junctionModuleCjs=compatibilityResult.junctionModuleCjs;checks.junctionModuleEsm=compatibilityResult.junctionModuleEsm;
  checks.junctionCleanup=compatibilityResult.junctionCleanup;
  checks.compatibilitySlotCleanup=compatibilityResult.slotCleanup;
  progress('network');const network={};

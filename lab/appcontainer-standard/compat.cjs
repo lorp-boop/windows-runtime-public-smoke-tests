@@ -1,6 +1,7 @@
 'use strict';
 // Public trusted compatibility fixture only. No package or Harness code.
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),cp=require('node:child_process'),crypto=require('node:crypto');
+const guard=require('./path-guard.cjs');const {pathToFileURL}=require('node:url');
 const knownErrors=new Set(['EACCES','EPERM','ENOENT','EEXIST','EINVAL','ETIMEDOUT','ENOSYS','ENOTSUP','ERR_CHILD_PROCESS_STDIO_MAXBUFFER','EISDIR','ENOTDIR','EBUSY']);
 const code=e=>knownErrors.has(e?.code)?e.code:'other';
 const canon=x=>path.win32.resolve(x).toUpperCase();
@@ -50,17 +51,18 @@ function cleanupFixture(slot){
   if(!inside(slot,target)||!inside(slot,link))return false;
   try{
    const st=fs.lstatSync(link);
-   if(!st.isSymbolicLink()||!same(fs.realpathSync(link),target)||!safeDir(target))return false;
+   if(!st.isSymbolicLink()||!same(guard.checkJunction(slot,link,target),target)||!safeDir(target))return false;
    fs.unlinkSync(link);
    if(fs.existsSync(link)||!safeDir(target)||fs.readFileSync(path.join(target,'marker.txt'),'utf8')!==marker)return false;
   }catch(e){if(e.code!=='ENOENT')return false;}
   if(fs.existsSync(target)){
    if(!safeDir(target))return false;
    const names=fs.readdirSync(target);
-   if(names.length>1||(names.length===1&&names[0]!=='marker.txt'))return false;
-   if(names.length===1){
-    const f=path.join(target,'marker.txt'),st=fs.lstatSync(f);
-    if(!st.isFile()||st.isSymbolicLink()||fs.readFileSync(f,'utf8')!==marker)return false;
+   const expected={'marker.txt':marker,'module.cjs':'module.exports=42\n','module.mjs':'export const answer=42;\n'};
+   if(names.length>3||names.some(n=>!Object.hasOwn(expected,n)))return false;
+   for(const name of names){
+    const f=path.join(target,name),st=fs.lstatSync(f);
+    if(!st.isFile()||st.isSymbolicLink()||fs.readFileSync(f,'utf8')!==expected[name])return false;
     fs.unlinkSync(f);
    }
    fs.rmdirSync(target);
@@ -69,7 +71,7 @@ function cleanupFixture(slot){
  if(fs.readdirSync(fixture).length!==0)return false;fs.rmdirSync(fixture);return true;
 }
 async function compatibility(cfg,role){
- const out={slot:false,defaultPipe:false,defaultPipeError:'not-run',ownedStdio:false,ownedStdioError:null,junctionProbe:false,junctionError:null,junctionCleanup:false,slotCleanup:false};
+ const out={slot:false,defaultPipe:false,defaultPipeError:'not-run',ownedStdio:false,ownedStdioError:null,junctionProbe:false,junctionError:null,junctionModuleCjs:false,junctionModuleEsm:false,junctionModuleError:null,junctionCleanup:false,slotCleanup:false};
  let slot;
  const stage=tag=>{try{fs.writeFileSync(path.join(cfg.allowed,role+'.compat-stage'),tag,{flag:'w'});}catch{}};
  try{
@@ -105,6 +107,17 @@ async function compatibility(cfg,role){
     out.junctionProbe=r.status===0&&r.stdout==='PUBLIC_CLI_JUNCTIONS_V1:2/2\n'&&r.stderr===''&&!r.error;
     out.junctionError=r.error||(!out.junctionProbe?(failedLine?.match(/^PUBLIC_CLI_PLACEMENT_FAILED_V1:([A-Z_]{1,32})$/)?.[1]||'unexpected-result'):null);
    }catch(e){out.junctionError=code(e);}
+   if(out.junctionProbe){
+    stage('junction-module-start');
+    try{
+     const fixture=path.join(slot,'junction-fixture');
+     const link=path.join(fixture,'link-a'),target=path.join(fixture,'target-a');
+     guard.checkJunction(slot,link,target);
+     out.junctionModuleCjs=require(path.join(link,'module.cjs'))===42;
+     out.junctionModuleEsm=(await import(pathToFileURL(path.join(link,'module.mjs')).href)).answer===42;
+    }catch(e){out.junctionModuleError=code(e);}
+    stage('junction-module-end');
+   }
    stage('junction-end');
   }
  }catch(e){out.junctionError=code(e);}

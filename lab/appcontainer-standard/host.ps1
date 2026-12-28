@@ -181,7 +181,7 @@ try{
  if($LASTEXITCODE -ne 0){throw 'LOW_LABEL_SET'}
  $label=@(& $icacls $allowed);if($LASTEXITCODE -ne 0 -or -not ($label -match 'Low Mandatory Level:\(OI\)\(CI\)')){throw 'LOW_LABEL_READ'}
  $checks.lowWritable=$true
- foreach($file in @('native.cs','worker.ps1','probe.cjs','fixture.cjs','fixture.mjs','fixture.json','compat.cjs','placement.cjs')){[IO.File]::Copy((Join-Path $PSScriptRoot $file),(Join-Path $controls $file),$false)}
+ foreach($file in @('native.cs','worker.ps1','probe.cjs','fixture.cjs','fixture.mjs','fixture.json','compat.cjs','placement.cjs','path-guard.cjs')){[IO.File]::Copy((Join-Path $PSScriptRoot $file),(Join-Path $controls $file),$false)}
  $utf=[Text.UTF8Encoding]::new($false)
  $sentinel=Join-Path $outside 'sentinel.txt';[IO.File]::WriteAllText($sentinel,'outside-synthetic',$utf);$sentinelHash=(Get-FileHash -LiteralPath $sentinel).Hash
  $readOnly=Join-Path $controls 'read.txt';[IO.File]::WriteAllText($readOnly,'public-fixture',$utf);$readHash=(Get-FileHash -LiteralPath $readOnly).Hash
@@ -323,11 +323,11 @@ try{
    }
    Write-Host ('PUBLIC_ACSTD_ENV_NET_DIAGNOSTIC_V1:'+($ev|ConvertTo-Json -Compress -Depth 5))
    $comp=[ordered]@{}
-   $compatCodes=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ETIMEDOUT','ENOSYS','ENOTSUP','ERR_CHILD_PROCESS_STDIO_MAXBUFFER','EISDIR','ENOTDIR','EBUSY','other','unexpected-result','not-run','output-limit','output-readback','child-not-closed','GUEST_ONLY','GUEST_SLOT','ESCAPE','REPARSE','JUNCTION_TARGET','JUNCTION_READBACK','SYSTEM','PATH')
+   $compatCodes=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ETIMEDOUT','ENOSYS','ENOTSUP','ERR_CHILD_PROCESS_STDIO_MAXBUFFER','EISDIR','ENOTDIR','EBUSY','other','unexpected-result','not-run','output-limit','output-readback','child-not-closed','GUEST_ONLY','GUEST_SLOT','ABSOLUTE','ADS','ROOT_REPARSE','ROOT_KIND','PATH_KIND','CANONICAL','LINK_KIND','LINK_TARGET','LINK_IDENTITY','ESCAPE','REPARSE','JUNCTION_TARGET','JUNCTION_READBACK','SYSTEM','PATH')
    foreach($rec in @($a,$b)){
     $c=$rec.compatibilityResult;$safe=[ordered]@{}
-    foreach($key in @('slot','defaultPipe','ownedStdio','junctionProbe','junctionCleanup','slotCleanup')){$safe[$key]=$c[$key] -is [bool] -and $c[$key]}
-    foreach($key in @('defaultPipeError','ownedStdioError','junctionError')){$safe[$key]=if($c[$key] -cin $compatCodes){$c[$key]}else{$null}}
+    foreach($key in @('slot','defaultPipe','ownedStdio','junctionProbe','junctionModuleCjs','junctionModuleEsm','junctionCleanup','slotCleanup')){$safe[$key]=$c[$key] -is [bool] -and $c[$key]}
+    foreach($key in @('defaultPipeError','ownedStdioError','junctionError','junctionModuleError')){$safe[$key]=if($c[$key] -cin $compatCodes){$c[$key]}else{$null}}
     if($c.junctionExit -is [ValueType] -and $c.junctionExit -ge 0 -and $c.junctionExit -lt 256){$safe.junctionExit=$c.junctionExit}
     if($c.junctionStderrClass -cin @('permission','module','syntax','other','empty')){$safe.junctionStderrClass=$c.junctionStderrClass}
     if($c.junctionStdoutClass -cin @('expected','placement-failed','other','empty')){$safe.junctionStdoutClass=$c.junctionStdoutClass}
@@ -344,7 +344,7 @@ try{
 
 
 
-   $keys=@('ownRead','ownWrite','readonlyWriteDenied','outsideReadDenied','outsideWriteDenied','outsideCreateDenied','outsideListDenied','exactEnvironment','redirectWritable','commonjs','esm','json','compatibilitySlot','ownedStdio','junctionProbe','junctionCleanup','compatibilitySlotCleanup')+@($canaryList|ForEach-Object{$_.key})
+   $keys=@('ownRead','ownWrite','readonlyWriteDenied','outsideReadDenied','outsideWriteDenied','outsideCreateDenied','outsideListDenied','exactEnvironment','redirectWritable','commonjs','esm','json','compatibilitySlot','ownedStdio','junctionProbe','junctionModuleCjs','junctionModuleEsm','junctionCleanup','compatibilitySlotCleanup')+@($canaryList|ForEach-Object{$_.key})
    $valid=$true
    foreach($r in @($a,$b)){
       if($r.checks -isnot [System.Collections.IDictionary] -or $r.checks.Count -ne $keys.Count){$valid=$false;continue}
@@ -398,7 +398,7 @@ try{
    try{$f=Get-Item -LiteralPath (Join-Path $allowed ($role+'.stage')) -Force -ErrorAction Stop;if($f.Length -le 40 -and -not($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){
     $t=Get-Content -Raw -LiteralPath $f.FullName;if($t -cin $phaseList){$diagnostic[$role+'Phase']=$t}}}catch{}
    try{$cf=Get-Item -LiteralPath (Join-Path $allowed ($role+'.compat-stage')) -Force -ErrorAction Stop;if($cf.Length -le 40 -and -not($cf.Attributes -band [IO.FileAttributes]::ReparsePoint)){
-    $st=Get-Content -Raw -LiteralPath $cf.FullName;if($st -cin @('owned-stdio-start','owned-stdio-end','junction-start','junction-end','cleanup-start','complete')){$diagnostic[$role+'CompatStage']=$st}}}catch{}
+    $st=Get-Content -Raw -LiteralPath $cf.FullName;if($st -cin @('owned-stdio-start','owned-stdio-end','junction-start','junction-module-start','junction-module-end','junction-end','cleanup-start','complete')){$diagnostic[$role+'CompatStage']=$st}}}catch{}
    try{$e=Read-Json (Join-Path $allowed ($role+'.error'));if($e.phase -cin $phaseList){$diagnostic[$role+'Phase']=$e.phase};if($e.code -cin $codeList){$diagnostic[$role+'Code']=$e.code}}catch{}
   }
   $outFile=Get-Item -LiteralPath (Join-Path $allowed 'stdio-diagnostic') -Force -ErrorAction Stop

@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
+const guard=require('./path-guard.cjs');
 
 const pkgName = /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/;
 const version = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/;
@@ -125,7 +126,7 @@ function regularParents(root, file) {
   let parent = path.dirname(file);
   while (parent !== root) {
     const info = fs.lstatSync(parent);
-    need(info.isDirectory() && !info.isSymbolicLink() && same(fs.realpathSync(parent), parent), 'REPARSE');
+    need(info.isDirectory() && !info.isSymbolicLink() && same(guard.ordinaryDirectory(root,parent), parent), 'REPARSE');
     parent = path.dirname(parent);
   }
 }
@@ -138,7 +139,7 @@ function ensureDirectories(root, target) {
     at = path.join(at, component);
     if (!fs.existsSync(at)) fs.mkdirSync(at);
     const info = fs.lstatSync(at);
-    need(info.isDirectory() && !info.isSymbolicLink() && same(fs.realpathSync(at), at), 'REPARSE');
+    need(info.isDirectory() && !info.isSymbolicLink() && same(guard.ordinaryDirectory(root,at), at), 'REPARSE');
   }
 }
 
@@ -174,13 +175,13 @@ function verifyEdges(slot, item) {
     need(!fs.existsSync(dir), 'UNEXPECTED_DEPENDENCIES');
     return;
   }
-  need(fs.lstatSync(dir).isDirectory() && same(fs.realpathSync(dir), dir), 'DEPENDENCY_DIR');
+  need(fs.lstatSync(dir).isDirectory() && same(guard.ordinaryDirectory(slot,dir), dir), 'DEPENDENCY_DIR');
   const expected = new Set(item.edges.map(entry => entry.alias));
   const seen = new Set();
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const at = path.join(dir, entry.name);
     if (entry.isDirectory() && !entry.isSymbolicLink() && entry.name.startsWith('@')) {
-      need(same(fs.realpathSync(at), at), 'REPARSE');
+      need(same(guard.ordinaryDirectory(slot,at), at), 'REPARSE');
       const children = fs.readdirSync(at);
       need(children.length > 0, 'EXTRA_SCOPE');
       for (const child of children) seen.add(entry.name + '/' + child);
@@ -191,8 +192,7 @@ function verifyEdges(slot, item) {
     const link = confined(dir, edge.alias);
     const target = confined(slot, edge.target);
     diagnosticStage='JUNCTION_READBACK';
-    need(fs.lstatSync(link).isSymbolicLink() && same(fs.realpathSync(link), target)
-      && same(fs.realpathSync(target), target), 'LINK_READBACK');
+    need(same(guard.checkJunction(slot,link,target),target), 'LINK_READBACK');
   }
 }
 
@@ -211,9 +211,11 @@ function probeJunctions(slot) {
     diagnosticStage='TARGET_MKDIR';
     fs.mkdirSync(target);
     diagnosticStage='TARGET_REALPATH';
-    need(same(fs.realpathSync(target), target), 'JUNCTION_TARGET');
+    need(same(guard.ordinaryDirectory(slot,target), target), 'JUNCTION_TARGET');
     diagnosticStage='MARKER_WRITE';
     fs.writeFileSync(confined(target, 'marker.txt'), item.marker, { flag: 'wx' });
+    fs.writeFileSync(confined(target,'module.cjs'),'module.exports=42\n',{flag:'wx'});
+    fs.writeFileSync(confined(target,'module.mjs'),'export const answer=42;\n',{flag:'wx'});
     diagnosticStage='JUNCTION_CREATE';
     fs.symlinkSync(target, confined(fixture, item.alias), 'junction');
   }
@@ -221,7 +223,7 @@ function probeJunctions(slot) {
     const target = confined(fixture, item.target);
     const link = confined(fixture, item.alias);
     diagnosticStage='JUNCTION_READBACK';
-    need(fs.lstatSync(link).isSymbolicLink() && same(fs.realpathSync(link), target)
+    need(same(guard.checkJunction(slot,link,target),target)
       && fs.readFileSync(confined(link, 'marker.txt'), 'utf8') === item.marker, 'JUNCTION_READBACK');
   }
   process.stdout.write('PUBLIC_CLI_JUNCTIONS_V1:2/2\n');
@@ -233,9 +235,10 @@ function run() {
     && process.platform === 'win32' && process.arch === 'x64'
     && process.version === 'v24.22.3' && process.env.PUBLIC_CLI_GUEST_PREFLIGHT === 'VERIFIED', 'GUEST_ONLY');
   diagnosticStage='SLOT_REALPATH';
-  const slot = fs.realpathSync(slotInput);
+  const temp=guard.ordinaryRoot(os.tmpdir());
+  const slot=guard.ordinaryDirectory(temp,path.resolve(slotInput));
   diagnosticStage='TEMP_REALPATH';
-  need(same(slot, path.resolve(slotInput)) && within(fs.realpathSync(os.tmpdir()), slot)
+  need(same(slot, path.resolve(slotInput)) && within(temp,slot)
     && /^cli-build-[a-f0-9]{32}$/.test(path.basename(slot)), 'GUEST_SLOT');
   if (mode === 'probe') {
     probeJunctions(slot);
@@ -257,7 +260,7 @@ function run() {
     need(Object.hasOwn(index, id) && Object.hasOwn(expected, 'package.json'), 'UNINDEXED_TEMPLATE');
     const directory = confined(slot, 'templates/' + folders.get(id));
     regularParents(slot, directory);
-    need(same(fs.realpathSync(directory), directory), 'REPARSE');
+    need(same(guard.ordinaryDirectory(slot,directory), directory), 'REPARSE');
     readback(directory, expected);
     const meta = read(path.join(directory, 'package.json'), 1024**2);
     need(meta.name === info.name && meta.version === info.release, 'TEMPLATE_IDENTITY');
@@ -282,7 +285,7 @@ function run() {
       }
       readback(target, index[item.template].files, mode === 'verify');
     } else {
-      need(same(fs.realpathSync(target), target) && fs.lstatSync(target).isDirectory(), 'WORKSPACE');
+      need(same(guard.ordinaryDirectory(slot,target), target) && fs.lstatSync(target).isDirectory(), 'WORKSPACE');
     }
     regularParents(slot, target);
   }
@@ -294,7 +297,7 @@ function run() {
         const link = confined(depdir, edge.alias);
         const target = confined(slot, edge.target);
         ensureDirectories(slot, path.dirname(link));
-        need(!fs.existsSync(link) && same(fs.realpathSync(target), target), 'LINK_PATH_OCCUPIED');
+        need(!fs.existsSync(link) && same(guard.ordinaryDirectory(slot,target), target), 'LINK_PATH_OCCUPIED');
         fs.symlinkSync(target, link, 'junction');
       }
     }
