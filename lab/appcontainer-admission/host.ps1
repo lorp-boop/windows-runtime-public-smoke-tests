@@ -194,7 +194,10 @@ try{
       canaries=@($canaryList|ForEach-Object {[ordered]@{key=$_.key;protocol=$_.protocol;host=$_.host;family=$_.family;port=$_.port}})}
    $conf=Join-Path $controls 'config.json';[IO.File]::WriteAllText($conf,($cfg|ConvertTo-Json -Depth 6 -Compress),$utf)
    $native.Launch($exe,(Join-Path $controls 'probe.cjs'),$allowed,[string[]]@($conf),[string[]]$envBlock)
-   $checks.parentBeforeResume=$native.TokenConforms($native.Pid) -and @($native.JobIds()).Count -eq 1 -and $native.JobIds()[0] -eq $native.Pid
+   $tokenOk=$native.TokenConforms($native.Pid)
+   $beforeIds=@($native.JobIds());$jobExact=$beforeIds.Count -eq 1 -and $beforeIds[0] -eq $native.Pid
+   $checks.parentBeforeResume=$tokenOk -and $jobExact
+   Write-Host ('PUBLIC_AC_TOKEN_DIAGNOSTIC_V1:'+([ordered]@{token=$tokenOk;tokenStage=$native.LastTokenStage;privilegeClass=$native.LastPrivilegeClass;jobCount=$beforeIds.Count;jobExact=$jobExact}|ConvertTo-Json -Compress))
    if(-not $checks.parentBeforeResume -or -not(Verify-Firewall)){throw 'PRE_ADMISSION'}
    $native.Resume()
    $watch=[Diagnostics.Stopwatch]::StartNew()
