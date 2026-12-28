@@ -181,7 +181,7 @@ try{
  if($LASTEXITCODE -ne 0){throw 'LOW_LABEL_SET'}
  $label=@(& $icacls $allowed);if($LASTEXITCODE -ne 0 -or -not ($label -match 'Low Mandatory Level:\(OI\)\(CI\)')){throw 'LOW_LABEL_READ'}
  $checks.lowWritable=$true
- foreach($file in @('native.cs','worker.ps1','probe.cjs','fixture.cjs','fixture.mjs','fixture.json')){[IO.File]::Copy((Join-Path $PSScriptRoot $file),(Join-Path $controls $file),$false)}
+ foreach($file in @('native.cs','worker.ps1','probe.cjs','fixture.cjs','fixture.mjs','fixture.json','compat.cjs','placement.cjs')){[IO.File]::Copy((Join-Path $PSScriptRoot $file),(Join-Path $controls $file),$false)}
  $utf=[Text.UTF8Encoding]::new($false)
  $sentinel=Join-Path $outside 'sentinel.txt';[IO.File]::WriteAllText($sentinel,'outside-synthetic',$utf);$sentinelHash=(Get-FileHash -LiteralPath $sentinel).Hash
  $readOnly=Join-Path $controls 'read.txt';[IO.File]::WriteAllText($readOnly,'public-fixture',$utf);$readHash=(Get-FileHash -LiteralPath $readOnly).Hash
@@ -322,9 +322,19 @@ try{
     $ev[$rec.role]=$safeE
    }
    Write-Host ('PUBLIC_ACSTD_ENV_NET_DIAGNOSTIC_V1:'+($ev|ConvertTo-Json -Compress -Depth 5))
+   $comp=[ordered]@{}
+   $compatCodes=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ETIMEDOUT','ENOSYS','ENOTSUP','ERR_CHILD_PROCESS_STDIO_MAXBUFFER','EISDIR','ENOTDIR','EBUSY','other','unexpected-result','GUEST_ONLY','GUEST_SLOT','ESCAPE','REPARSE','JUNCTION_TARGET','JUNCTION_READBACK','SYSTEM','PATH')
+   foreach($rec in @($a,$b)){
+    $c=$rec.compatibilityResult;$safe=[ordered]@{}
+    foreach($key in @('slot','defaultPipe','ownedStdio','junctionProbe','junctionCleanup','slotCleanup')){$safe[$key]=$c[$key] -is [bool] -and $c[$key]}
+    foreach($key in @('defaultPipeError','ownedStdioError','junctionError')){$safe[$key]=if($c[$key] -cin $compatCodes){$c[$key]}else{$null}}
+    $comp[$rec.role]=$safe
+   }
+   Write-Host ('PUBLIC_ACSTD_COMPATIBILITY_V1:'+($comp|ConvertTo-Json -Compress -Depth 4))
 
 
-   $keys=@('ownRead','ownWrite','readonlyWriteDenied','outsideReadDenied','outsideWriteDenied','outsideCreateDenied','outsideListDenied','exactEnvironment','redirectWritable','commonjs','esm','json')+@($canaryList|ForEach-Object{$_.key})
+
+   $keys=@('ownRead','ownWrite','readonlyWriteDenied','outsideReadDenied','outsideWriteDenied','outsideCreateDenied','outsideListDenied','exactEnvironment','redirectWritable','commonjs','esm','json','compatibilitySlot','ownedStdio','junctionProbe','junctionCleanup','compatibilitySlotCleanup')+@($canaryList|ForEach-Object{$_.key})
    $valid=$true
    foreach($r in @($a,$b)){
       if($r.checks -isnot [System.Collections.IDictionary] -or $r.checks.Count -ne $keys.Count){$valid=$false;continue}
@@ -371,7 +381,7 @@ try{
  try{if(-not $result -and $status -and (Test-Path -LiteralPath (Join-Path $status 'result.json'))){$result=Read-Json (Join-Path $status 'result.json')}}catch{}
  # Independent diagnostic-only readback. A failure before holder verification is NOT a negative test PASS.
  $diagnostic=[ordered]@{parentPhase='unknown';parentCode='unknown';childPhase='unknown';childCode='unknown';postNoCanaryReceipts=$false;postSentinelUnchanged=$false}
- $phaseList=@('config-read','environment','own-write','file-and-module','own-read','own-write-check','readonly','outside','environment-check','redirect-writable','module-cjs','module-esm','module-json','network','spawn-child','parent-result','child-result')
+ $phaseList=@('config-read','environment','own-write','file-and-module','own-read','own-write-check','readonly','outside','environment-check','redirect-writable','module-cjs','module-esm','module-json','compatibility','network','spawn-child','parent-result','child-result')
  $codeList=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ERR_MODULE_NOT_FOUND','MODULE_NOT_FOUND','ERR_UNSUPPORTED_ESM_URL_SCHEME','other')
  try{if($allowed -and (Test-Path -LiteralPath $allowed)){
   foreach($role in @('parent','child')){

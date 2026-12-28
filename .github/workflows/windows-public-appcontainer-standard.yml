@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   standard-startup:
-    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo public AppContainer standard documented redirection once'
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo public AppContainer standard junction stdio once'
     runs-on: windows-2025
     timeout-minutes: 12
     steps:
@@ -32,7 +32,7 @@ jobs:
           }
           Add-Type -Path './lab/appcontainer-standard/native.cs'
           Write-Host 'PUBLIC_ACSTD_PREFLIGHT_V1:PASS'
-      - name: Test pinned Node modules and containment from a temporary standard account
+      - name: Test pinned Node and public junction compatibility
         id: standard-startup
         shell: pwsh
         timeout-minutes: 8

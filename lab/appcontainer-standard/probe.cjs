@@ -73,6 +73,13 @@ async function main(){
  progress('module-cjs');checks.commonjs=require(path.join(cfg.controls,'fixture.cjs'))===42;
  progress('module-esm');checks.esm=(await import(require('node:url').pathToFileURL(path.join(cfg.controls,'fixture.mjs')).href)).answer===42;
  progress('module-json');checks.json=require(path.join(cfg.controls,'fixture.json')).answer===42;
+ progress('compatibility');
+ const compatibilityResult=require(path.join(cfg.controls,'compat.cjs')).compatibility(cfg,role);
+ checks.compatibilitySlot=compatibilityResult.slot;
+ checks.ownedStdio=compatibilityResult.ownedStdio;
+ checks.junctionProbe=compatibilityResult.junctionProbe;
+ checks.junctionCleanup=compatibilityResult.junctionCleanup;
+ checks.compatibilitySlotCleanup=compatibilityResult.slotCleanup;
  progress('network');const network={};
  for(const c of cfg.canaries){const out=await(c.protocol==='tcp'?tcp(c):udp(c));network[c.key]=out;
    checks[c.key]=c.protocol==='tcp'?['denied','timeout'].includes(out):['denied','submitted'].includes(out);}
@@ -90,7 +97,7 @@ async function main(){
    relativeShape[k]=parts.map(x=>x.toLowerCase()===cfg.appContainerName.toLowerCase()?'moniker':x.toLowerCase()===cfg.packageSid.toLowerCase()?'sid':/^(packages|ac|temp|local|localcache)$/i.test(x)?x.toLowerCase():'other').join('/');
  }
  const envEvidence={expectedCount:Object.keys(expected).length,actualCount:Object.keys(actual).length,missing,changed,changedClass,equivalentPaths,redirectedPaths,relativeShape,extraKnown:extras.filter(k=>knownExtra.has(k)).sort(),extraUnknown:extras.filter(k=>!knownExtra.has(k)).length,secretLike:extras.filter(k=>/TOKEN|SECRET|PASSWORD|GITHUB|ACTIONS|API_KEY|CREDENTIAL/i.test(k)).length};
- const result={nonce:cfg.nonce,role,pid:process.pid,checks,network,networkCodes:netErrorCodes,environmentEvidence:envEvidence};
+ const result={nonce:cfg.nonce,role,pid:process.pid,checks,network,networkCodes:netErrorCodes,environmentEvidence:envEvidence,compatibilityResult};
  if(role==='parent'){
    progress('spawn-child');const proc=cp.spawn(process.execPath,['--preserve-symlinks','--preserve-symlinks-main',__filename,process.argv[2],'child'],{cwd:p,env:process.env,windowsHide:true,stdio:[0,1,2]});
    let childFailed=false;proc.on('error',()=>{childFailed=true;});result.childPid=proc.pid||0;
