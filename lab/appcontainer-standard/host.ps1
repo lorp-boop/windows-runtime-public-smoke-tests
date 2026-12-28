@@ -328,6 +328,9 @@ try{
     $c=$rec.compatibilityResult;$safe=[ordered]@{}
     foreach($key in @('slot','defaultPipe','ownedStdio','junctionProbe','junctionCleanup','slotCleanup')){$safe[$key]=$c[$key] -is [bool] -and $c[$key]}
     foreach($key in @('defaultPipeError','ownedStdioError','junctionError')){$safe[$key]=if($c[$key] -cin $compatCodes){$c[$key]}else{$null}}
+    if($c.junctionExit -is [ValueType] -and $c.junctionExit -ge 0 -and $c.junctionExit -lt 256){$safe.junctionExit=$c.junctionExit}
+    if($c.junctionStderrClass -cin @('permission','module','syntax','other','empty')){$safe.junctionStderrClass=$c.junctionStderrClass}
+    if($c.junctionStdoutClass -cin @('expected','placement-failed','other','empty')){$safe.junctionStdoutClass=$c.junctionStdoutClass}
     $comp[$rec.role]=$safe
    }
    Write-Host ('PUBLIC_ACSTD_COMPATIBILITY_V1:'+($comp|ConvertTo-Json -Compress -Depth 4))
