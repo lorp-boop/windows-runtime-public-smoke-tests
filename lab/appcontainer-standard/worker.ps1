@@ -22,13 +22,16 @@ try{
  if($native.Sid -cne $PackageSid){throw 'PROFILE_SID'}
  $folder=$native.ProfileFolder();$out.profile=$true;$out.profileMapping=Test-Path -LiteralPath $mapping
  if(-not $out.profileMapping){throw 'PROFILE_MAPPING'}
- $out.stage='launch'
+ $out.stage='signature'
  $exe=Join-Path $env:SystemRoot 'System32\cmd.exe'
  if((Get-AuthenticodeSignature -LiteralPath $exe).Status -ne 'Valid'){throw 'SIGNED_SYSTEM_BINARY'}
+ $out.stage='environment'
  $envBlock=@(('SystemRoot='+$env:SystemRoot),('WINDIR='+$env:SystemRoot),('SystemDrive='+$env:SystemDrive),('PATH='+(Join-Path $env:SystemRoot 'System32')),
  ('TEMP='+$allowed),('TMP='+$allowed),('USERPROFILE='+$allowed),('LOCALAPPDATA='+$allowed),('APPDATA='+$allowed))
  if($envBlock.Count -ne 9){throw 'ENV_SHAPE'}
+ $out.stage='native-launch'
  $native.Launch($exe,(Join-Path $controls 'fixture.cjs'),$allowed,[string[]]@(),[string[]]$envBlock,'system')
+ $out.stage='inspect'
  $out.privateDesktop=$native.PrivateDesktopVerified;$out.caller=$native.RestrictedCallerVerified
  $ids=@($native.JobIds());$out.jobExact=($ids.Count -eq 1 -and $ids[0] -eq $native.Pid)
  $out.token=$native.TokenConforms($native.Pid)
@@ -47,9 +50,23 @@ try{
  $out.stage='observed'
 } catch {
  # Fixed stage and known numeric error only; never emit paths, credentials, or raw exception messages.
- $m=$_.Exception.Message
- if($m -match 'CREATE_SUSPENDED_STANDARD:([0-9]+)'){$out.launchWin32=[int]$Matches[1]}
- if($m -match 'STANDARD_CALLER_NONCONFORMING:([0-9]+)'){$out.callerWin32=[int]$Matches[1]}
+ $out.errorTag='UNCLASSIFIED';$out.errorCode=$null
+ $known=@('SIGNED_SYSTEM_BINARY','ENV_SHAPE','PATH','SYSTEM_PROBE','JOB_CREATE','JOB_LIMIT','JOB_LIMIT_READ','JOB_LIMIT_MATCH','FIXTURE_HANDLE_FLAGS','ATTR_SIZE','ATTR_INIT','ATTR_CAPS','ATTR_HANDLE_LIST','DESKTOP_SID','DESKTOP_DESCRIPTOR','STATION_CREATE','STATION_FLAGS','STATION_VISIBLE','STATION_PREVIOUS','STATION_SELECT','DESKTOP_CREATE','STATION_RESTORE','DESKTOP_ACL','STANDARD_CALLER_TOKEN','STANDARD_CALLER_NONCONFORMING','CREATE_SUSPENDED_STANDARD','JOB_ASSIGN','TOKEN_SIZE','TOKEN_QUERY','JOB_MEMBERSHIP','TOKEN_OPEN','WORKER_PRE_ADMISSION','HOST_ADMISSION_TIMEOUT','HOST_ADMISSION_TOKEN')
+ $ex=$_.Exception
+ for($i=0;$i -lt 5 -and $ex;$i++){
+   foreach($tag in $known){
+    if($ex.Message -match ([regex]::Escape($tag)+'(?::([0-9]+))?')){
+     $out.errorTag=$tag;if($Matches[1]){$out.errorCode=[int]$Matches[1]};break
+    }
+   }
+   if($out.errorTag -ne 'UNCLASSIFIED'){break}
+   if($ex -is [UnauthorizedAccessException]){$out.errorTag='UNAUTHORIZED_ACCESS'}
+   elseif($ex -is [IO.IOException]){$out.errorTag='IO_EXCEPTION'}
+   elseif($ex -is [System.ComponentModel.Win32Exception]){$out.errorTag='WIN32_EXCEPTION';$out.errorCode=$ex.NativeErrorCode}
+   $ex=$ex.InnerException
+ }
+ if($native){$out.privateDesktop=$native.PrivateDesktopVerified;$out.caller=$native.RestrictedCallerVerified}
+
 } finally {
  try{if($native){$out.cleanupJob=$native.StopJob();$out.cleanupStation=$native.ClosePrivateDesktop();$deleted=$native.DeleteProfile();$native.Dispose();$out.cleanupProfile=$deleted -and -not(Test-Path -LiteralPath $mapping) -and (-not $folder -or -not(Test-Path -LiteralPath $folder))}else{$out.cleanupJob=$true;$out.cleanupStation=$true;$out.cleanupProfile=-not(Test-Path -LiteralPath $mapping)}}catch{}
  Save-Json (Join-Path $status 'result.json') $out

@@ -229,11 +229,14 @@ try{
  $checks.cleanup=@($cleanup.Values|Where-Object {$_ -ne $true}).Count -eq 0
  $safe=[ordered]@{stage='unknown';success=$false;exitCode=$null;profileMapping=$false;caller=$false;token=$false;jobExact=$false;privateDesktop=$false;cleanupProfile=$false;cleanupStation=$false;cleanupJob=$false}
  if($result){
-  if($result.stage -cin @('initial','native','profile','launch','suspended','resumed','observed')){$safe.stage=$result.stage}
+  if($result.stage -cin @('initial','native','profile','signature','environment','native-launch','inspect','suspended','resumed','observed')){$safe.stage=$result.stage}
   foreach($k in @('success','profileMapping','caller','token','jobExact','privateDesktop','cleanupProfile','cleanupStation','cleanupJob')){$safe[$k]=$result[$k] -is [bool] -and $result[$k]}
   if($result.exitCode -is [ValueType]){$safe.exitCode=$result.exitCode}
   if($result.launchWin32 -is [ValueType]){$safe.launchWin32=$result.launchWin32}
   if($result.callerWin32 -is [ValueType]){$safe.callerWin32=$result.callerWin32}
+  $known=@('SIGNED_SYSTEM_BINARY','ENV_SHAPE','PATH','SYSTEM_PROBE','JOB_CREATE','JOB_LIMIT','JOB_LIMIT_READ','JOB_LIMIT_MATCH','FIXTURE_HANDLE_FLAGS','ATTR_SIZE','ATTR_INIT','ATTR_CAPS','ATTR_HANDLE_LIST','DESKTOP_SID','DESKTOP_DESCRIPTOR','STATION_CREATE','STATION_FLAGS','STATION_VISIBLE','STATION_PREVIOUS','STATION_SELECT','DESKTOP_CREATE','STATION_RESTORE','DESKTOP_ACL','STANDARD_CALLER_TOKEN','STANDARD_CALLER_NONCONFORMING','CREATE_SUSPENDED_STANDARD','JOB_ASSIGN','TOKEN_SIZE','TOKEN_QUERY','JOB_MEMBERSHIP','TOKEN_OPEN','WORKER_PRE_ADMISSION','HOST_ADMISSION_TIMEOUT','HOST_ADMISSION_TOKEN','UNAUTHORIZED_ACCESS','IO_EXCEPTION','WIN32_EXCEPTION','UNCLASSIFIED')
+  if($result.errorTag -cin $known){$safe.errorTag=$result.errorTag}
+  if($result.errorCode -is [ValueType]){$safe.errorCode=$result.errorCode}
  }
  Write-Host ('PUBLIC_ACSTD_RESULT_V1:'+($safe|ConvertTo-Json -Compress))
  Write-Host ('PUBLIC_ACSTD_CLEANUP_V1:'+($cleanup|ConvertTo-Json -Compress))
