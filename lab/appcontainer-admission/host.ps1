@@ -3,6 +3,26 @@ if($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows
    $env:GITHUB_REPOSITORY -cne 'lorp-boop/windows-runtime-public-smoke-tests' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
    $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:GITHUB_RUN_ID -cnotmatch '^\d+$'){throw 'Not authorized hosted synthetic environment'}
 if(-not [Environment]::Is64BitProcess){throw 'x64 required'}
+function New-RuleNames([string]$tag) {
+  if($tag -cnotmatch '^[a-f0-9]{32}$'){throw 'RULE_TAG'}
+  return @(('public-ac-in-'+$tag),('public-ac-out-'+$tag))
+}
+function New-FixtureEnvironment([string]$systemRoot,[string]$systemDrive,[string]$allowed) {
+  $values=@(('SystemRoot='+$systemRoot),('WINDIR='+$systemRoot),('SystemDrive='+$systemDrive),('PATH='+(Join-Path $systemRoot 'System32')),
+            ('TEMP='+$allowed),('TMP='+$allowed),('USERPROFILE='+$allowed),('LOCALAPPDATA='+$allowed),('APPDATA='+$allowed))
+  if($values.Count -ne 9 -or @($values|ForEach-Object {$_.Split('=')[0]}|Sort-Object -Unique).Count -ne 9){throw 'ENV_SHAPE'}
+  return $values
+}
+function Test-Construction {
+ $t='a'*32;$n=@(New-RuleNames $t)
+ if($n.Count -ne 2 -or $n[0] -cne ('public-ac-in-'+$t) -or $n[1] -cne ('public-ac-out-'+$t)){throw 'RULE_FIXTURE'}
+ $e=@(New-FixtureEnvironment 'C:\Windows' 'C:' 'C:\SyntheticFixture')
+ $expected=@('SystemRoot=C:\Windows','WINDIR=C:\Windows','SystemDrive=C:','PATH=C:\Windows\System32','TEMP=C:\SyntheticFixture','TMP=C:\SyntheticFixture','USERPROFILE=C:\SyntheticFixture','LOCALAPPDATA=C:\SyntheticFixture','APPDATA=C:\SyntheticFixture')
+ if($e.Count -ne 9 -or ($e -join '|') -cne ($expected -join '|')){throw 'ENV_FIXTURE'}
+ Write-Host 'PUBLIC_AC_CONSTRUCTION_FIXTURES_V1:PASS'
+}
+
+Test-Construction
 Add-Type -Path (Join-Path $PSScriptRoot 'native.cs')
 $tag=[Guid]::NewGuid().ToString('N');$profile='public.acfixture.'+$tag
 $base=(Get-Item -LiteralPath $env:RUNNER_TEMP).FullName
@@ -11,7 +31,7 @@ $root=Join-Path $base ('public-ac-'+$tag)
 $outside=Join-Path $base ('public-ac-outside-'+$tag)
 $receipt=Join-Path $base ('public-ac-receipt-'+$env:GITHUB_RUN_ID+'-1.json')
 if((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $outside) -or (Test-Path -LiteralPath $receipt)){throw 'Identity collision'}
-$names=@('public-ac-in-'+$tag,'public-ac-out-'+$tag)
+$names=@(New-RuleNames $tag)
 $sid=[PublicAcFixture]::Derive($profile)
 $registry='HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\'+$sid
 if(Test-Path -LiteralPath $registry){throw 'Profile mapping collision'}
@@ -168,8 +188,7 @@ try{
    $readOnly=Join-Path $controls 'read.txt';$outsideRead=Join-Path $outside 'sentinel.txt';$outsideCreate=Join-Path $outside 'created.txt'
    [IO.File]::WriteAllText($readOnly,'public-fixture',$utf);[IO.File]::WriteAllText($outsideRead,'outside-synthetic-fixture',$utf)
    $sentinelHash=(Get-FileHash $outsideRead).Hash;$readHash=(Get-FileHash $readOnly).Hash
-   $envBlock=@('SystemRoot='+$env:SystemRoot,'WINDIR='+$env:SystemRoot,'SystemDrive='+$env:SystemDrive,'PATH='+(Join-Path $env:SystemRoot 'System32'),
-       'TEMP='+$allowed,'TMP='+$allowed,'USERPROFILE='+$allowed,'LOCALAPPDATA='+$allowed,'APPDATA='+$allowed)
+   $envBlock=@(New-FixtureEnvironment $env:SystemRoot $env:SystemDrive $allowed)
    $nonce=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
    $cfg=[ordered]@{nonce=$nonce;controls=$controls;allowed=$allowed;readOnly=$readOnly;outsideRead=$outsideRead;outsideCreate=$outsideCreate;outsideDir=$outside;environment=$envBlock;
       canaries=@($canaryList|ForEach-Object {[ordered]@{key=$_.key;protocol=$_.protocol;host=$_.host;family=$_.family;port=$_.port}})}
