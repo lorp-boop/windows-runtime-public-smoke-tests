@@ -41,7 +41,7 @@ function Write-Receipt($folder,[bool]$profileAttempted=$false){
 Write-Receipt ''
 $native=$null;$folder='';$canaryList=[Collections.Generic.List[object]]::new()
 $checks=[ordered]@{hosted=$true;profile=$false;acl=$false;lowWritable=$false;firewallBefore=$false;
-  positiveCanaries=$false;nodeDigest=$false;parentBeforeResume=$false;rootChildExact=$false;
+  positiveCanaries=$false;nodeDigest=$false;restrictedCaller=$false;parentBeforeResume=$false;rootChildExact=$false;
   rootChildTokens=$false;syntheticChecks=$false;noNetworkReceipts=$false;firewallAfter=$false;
   sentinelUnchanged=$false;normalExit=$false;jobEmpty=$false;cleanup=$false}
 $cleanup=[ordered]@{job=$false;profile=$false;rules=$false;roots=$false}
@@ -194,10 +194,11 @@ try{
       canaries=@($canaryList|ForEach-Object {[ordered]@{key=$_.key;protocol=$_.protocol;host=$_.host;family=$_.family;port=$_.port}})}
    $conf=Join-Path $controls 'config.json';[IO.File]::WriteAllText($conf,($cfg|ConvertTo-Json -Depth 6 -Compress),$utf)
    $native.Launch($exe,(Join-Path $controls 'probe.cjs'),$allowed,[string[]]@($conf),[string[]]$envBlock)
+   $checks.restrictedCaller=$native.RestrictedCallerVerified
    $tokenOk=$native.TokenConforms($native.Pid)
    $beforeIds=@($native.JobIds());$jobExact=$beforeIds.Count -eq 1 -and $beforeIds[0] -eq $native.Pid
-   $checks.parentBeforeResume=$tokenOk -and $jobExact
-   Write-Host ('PUBLIC_AC_TOKEN_DIAGNOSTIC_V1:'+([ordered]@{token=$tokenOk;tokenStage=$native.LastTokenStage;privilegeClass=$native.LastPrivilegeClass;jobCount=$beforeIds.Count;jobExact=$jobExact}|ConvertTo-Json -Compress))
+   $checks.parentBeforeResume=$checks.restrictedCaller -and $tokenOk -and $jobExact
+   Write-Host ('PUBLIC_AC_TOKEN_DIAGNOSTIC_V1:'+([ordered]@{restrictedCaller=$checks.restrictedCaller;token=$tokenOk;tokenStage=$native.LastTokenStage;privilegeClass=$native.LastPrivilegeClass;jobCount=$beforeIds.Count;jobExact=$jobExact}|ConvertTo-Json -Compress))
    if(-not $checks.parentBeforeResume -or -not(Verify-Firewall)){throw 'PRE_ADMISSION'}
    $native.Resume()
    $watch=[Diagnostics.Stopwatch]::StartNew()

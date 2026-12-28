@@ -7,6 +7,7 @@ using System.Security.Principal;
 using System.Text;
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 public sealed class PublicAcFixture : IDisposable {
+ [StructLayout(LayoutKind.Sequential)] struct SA {public IntPtr Sid;public uint Attributes;}
  [StructLayout(LayoutKind.Sequential)] struct SC {public IntPtr Sid, Caps; public uint Count, Reserved;}
  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct SI {
   public uint cb; public string lpReserved,lpDesktop,lpTitle; public uint dwX,dwY,dwXSize,dwYSize,dwXCountChars,dwYCountChars,dwFillAttribute,dwFlags;
@@ -26,7 +27,10 @@ public sealed class PublicAcFixture : IDisposable {
  [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true)] static extern bool InitializeProcThreadAttributeList(IntPtr list,int count,uint flags,ref IntPtr size);
  [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true)] static extern bool UpdateProcThreadAttribute(IntPtr list,uint flags,UIntPtr attribute,IntPtr value,IntPtr size,IntPtr prev,IntPtr ret);
  [DllImport("kernel32.dll",ExactSpelling=true)] static extern void DeleteProcThreadAttributeList(IntPtr list);
- [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern bool CreateProcessW(string app,StringBuilder cmd,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr env,string cwd,ref SIX si,out PI pi);
+ // Microsoft CreateRestrictedToken and CreateProcessAsUserW: restrict the current token, not another account.
+ [DllImport("kernel32.dll",ExactSpelling=true)] static extern IntPtr GetCurrentProcess();
+ [DllImport("advapi32.dll",SetLastError=true,ExactSpelling=true)] static extern bool CreateRestrictedToken(IntPtr existing,uint flags,uint disableCount,ref SA disable,uint deleteCount,IntPtr delete,uint restrictCount,IntPtr restrict,out IntPtr token);
+ [DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern bool CreateProcessAsUserW(IntPtr token,string app,StringBuilder cmd,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr env,string cwd,ref SIX si,out PI pi);
  [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern IntPtr CreateJobObjectW(IntPtr sa,string name);
  [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true)] static extern bool SetInformationJobObject(IntPtr job,int cls,IntPtr data,uint size);
  [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true)] static extern bool QueryInformationJobObject(IntPtr job,int cls,IntPtr data,uint size,out uint ret);
@@ -49,6 +53,7 @@ public sealed class PublicAcFixture : IDisposable {
  public uint Pid {get;private set;}
  public string LastTokenStage {get;private set;}
  public string LastPrivilegeClass {get;private set;}
+ public bool RestrictedCallerVerified {get;private set;}
  static void Need(bool b,string tag){if(!b)throw new InvalidOperationException(tag+":"+Marshal.GetLastWin32Error());}
  static IntPtr Query(IntPtr token,int cls) {
   uint n; GetTokenInformation(token,cls,IntPtr.Zero,0,out n);
@@ -67,6 +72,34 @@ public sealed class PublicAcFixture : IDisposable {
   Sid=new SecurityIdentifier(profileSid).Value;
   if(Sid!=Derive(name)){Dispose();throw new InvalidOperationException("SID_MISMATCH");}
  }
+ bool LeastPrivilege(IntPtr token) {
+  IntPtr b=IntPtr.Zero;
+  try {
+   // Group list: exact administrator SID cannot be enabled. SID_AND_ATTRIBUTES alignment.
+   LastTokenStage="ADMIN_GROUP";b=Query(token,2);int count=Marshal.ReadInt32(b);if(count<0||count>4096)return false;int off=IntPtr.Size==8?8:4;int step=IntPtr.Size==8?16:8;
+   for(int i=0;i<count;i++){IntPtr g=Marshal.ReadIntPtr(b,off+i*step);uint attr=(uint)Marshal.ReadInt32(b,off+i*step+IntPtr.Size);if(g!=IntPtr.Zero&&new SecurityIdentifier(g).Value=="S-1-5-32-544"&&(attr&4)!=0)return false;}
+   Marshal.FreeHGlobal(b);b=IntPtr.Zero;
+   // No privilege beyond the single ordinary traversal privilege may be enabled.
+   LastTokenStage="PRIVILEGES";b=Query(token,3);int n=Marshal.ReadInt32(b);if(n<0||n>128)return false;
+   for(int i=0;i<n;i++){IntPtr luid=IntPtr.Add(b,4+12*i);uint attrs=(uint)Marshal.ReadInt32(luid,8);if((attrs&2)!=0){uint len=128;StringBuilder name=new StringBuilder(128);if(!LookupPrivilegeNameW(null,luid,name,ref len))return false;if(name.ToString()!="SeChangeNotifyPrivilege"){string q=name.ToString();LastPrivilegeClass=(q=="SeIncreaseWorkingSetPrivilege"||q=="SeTimeZonePrivilege"||q=="SeUndockPrivilege"||q=="SeShutdownPrivilege"||q=="SeDebugPrivilege"||q=="SeImpersonatePrivilege")?q:"other";return false;}}}
+
+   return true;
+  } finally {if(b!=IntPtr.Zero)Marshal.FreeHGlobal(b);}
+ }
+ IntPtr RestrictedCaller() {
+  IntPtr original=IntPtr.Zero,restricted=IntPtr.Zero,sidMem=IntPtr.Zero;
+  try {
+   // Current runner account only. Disable maximum privileges and convert Administrators to deny-only.
+   Need(OpenProcessToken(GetCurrentProcess(),0x008B,out original),"CALLER_TOKEN_OPEN");
+   SecurityIdentifier admin=new SecurityIdentifier("S-1-5-32-544");byte[] bytes=new byte[admin.BinaryLength];admin.GetBinaryForm(bytes,0);
+   sidMem=Marshal.AllocHGlobal(bytes.Length);Marshal.Copy(bytes,0,sidMem,bytes.Length);
+   SA disable=new SA{Sid=sidMem,Attributes=0};
+   Need(CreateRestrictedToken(original,1,1,ref disable,0,IntPtr.Zero,0,IntPtr.Zero,out restricted),"RESTRICT_CALLER");
+   if(!LeastPrivilege(restricted))throw new InvalidOperationException("RESTRICTED_CALLER_NONCONFORMING");
+   RestrictedCallerVerified=true;
+   IntPtr transfer=restricted;restricted=IntPtr.Zero;return transfer;
+  } finally{if(sidMem!=IntPtr.Zero)Marshal.FreeHGlobal(sidMem);if(original!=IntPtr.Zero)CloseHandle(original);if(restricted!=IntPtr.Zero)CloseHandle(restricted);}
+ }
  public void Launch(string exe,string probe,string cwd,string[] arguments,string[] entries) {
   if(launched||deleted)throw new InvalidOperationException("LAUNCH_ONCE");
   if(!System.IO.Path.IsPathRooted(exe)||!System.IO.Path.IsPathRooted(probe)||!System.IO.Path.IsPathRooted(cwd))throw new ArgumentException("PATH");
@@ -76,7 +109,7 @@ public sealed class PublicAcFixture : IDisposable {
   Array.Sort(entries,StringComparer.OrdinalIgnoreCase);
   foreach(string e in entries){if(e.IndexOf('\0')>=0||e.IndexOf('=')<=0)throw new ArgumentException("ENV");}
   IntPtr env=Marshal.StringToHGlobalUni(String.Join("\0",entries)+"\0\0");
-  IntPtr size=IntPtr.Zero,list=IntPtr.Zero,sc=IntPtr.Zero,jobSettings=IntPtr.Zero;bool init=false;
+  IntPtr size=IntPtr.Zero,list=IntPtr.Zero,sc=IntPtr.Zero,jobSettings=IntPtr.Zero,restricted=IntPtr.Zero;bool init=false;
   try {
    job=CreateJobObjectW(IntPtr.Zero,null);Need(job!=IntPtr.Zero,"JOB_CREATE");
    JOBX x=new JOBX();x.BasicLimitInformation.LimitFlags=0x2000; // KILL_ON_JOB_CLOSE, no breakaway flags.
@@ -90,11 +123,12 @@ public sealed class PublicAcFixture : IDisposable {
    sc=Marshal.AllocHGlobal(capSize);Marshal.StructureToPtr(caps,sc,false);
    Need(UpdateProcThreadAttribute(list,0,new UIntPtr(0x00020009),sc,new IntPtr(capSize),IntPtr.Zero,IntPtr.Zero),"ATTR_CAPS");
    SIX si=new SIX();si.Startup.cb=(uint)Marshal.SizeOf(typeof(SIX));si.Attributes=list;
-   PI pi;Need(CreateProcessW(exe,cmd,IntPtr.Zero,IntPtr.Zero,false,0x08080404,env,cwd,ref si,out pi),"CREATE_SUSPENDED");
+   restricted=RestrictedCaller();
+   PI pi;Need(CreateProcessAsUserW(restricted,exe,cmd,IntPtr.Zero,IntPtr.Zero,false,0x08080404,env,cwd,ref si,out pi),"CREATE_SUSPENDED_RESTRICTED");
    root=pi.Process;thread=pi.Thread;Pid=pi.Pid;launched=true;
    if(!AssignProcessToJobObject(job,root)){TerminateProcess(root,91);throw new InvalidOperationException("JOB_ASSIGN");}
    assigned=true;
-  } finally {if(init)DeleteProcThreadAttributeList(list);if(list!=IntPtr.Zero)Marshal.FreeHGlobal(list);if(sc!=IntPtr.Zero)Marshal.FreeHGlobal(sc);if(jobSettings!=IntPtr.Zero)Marshal.FreeHGlobal(jobSettings);Marshal.FreeHGlobal(env);}
+  } finally {if(restricted!=IntPtr.Zero)CloseHandle(restricted);if(init)DeleteProcThreadAttributeList(list);if(list!=IntPtr.Zero)Marshal.FreeHGlobal(list);if(sc!=IntPtr.Zero)Marshal.FreeHGlobal(sc);if(jobSettings!=IntPtr.Zero)Marshal.FreeHGlobal(jobSettings);Marshal.FreeHGlobal(env);}
  }
  public bool TokenConforms(uint pid) {
   LastTokenStage="PROCESS_OPEN";LastPrivilegeClass="none";
@@ -109,13 +143,7 @@ public sealed class PublicAcFixture : IDisposable {
    LastTokenStage="SID_MATCH";b=Query(token,31);IntPtr s=Marshal.ReadIntPtr(b);if(s==IntPtr.Zero||new SecurityIdentifier(s).Value!=Sid)return false;Marshal.FreeHGlobal(b);b=IntPtr.Zero;
    LastTokenStage="INTEGRITY";b=Query(token,25);IntPtr integ=Marshal.ReadIntPtr(b);if(integ==IntPtr.Zero)return false;byte cnt=Marshal.ReadByte(GetSidSubAuthorityCount(integ));
    if(cnt==0||Marshal.ReadInt32(GetSidSubAuthority(integ,(uint)(cnt-1)))>4096)return false;Marshal.FreeHGlobal(b);b=IntPtr.Zero;
-   // Group list: exact administrator SID cannot be enabled. SID_AND_ATTRIBUTES alignment.
-   LastTokenStage="ADMIN_GROUP";b=Query(token,2);int count=Marshal.ReadInt32(b);if(count<0||count>4096)return false;int off=IntPtr.Size==8?8:4;int step=IntPtr.Size==8?16:8;
-   for(int i=0;i<count;i++){IntPtr g=Marshal.ReadIntPtr(b,off+i*step);uint attr=(uint)Marshal.ReadInt32(b,off+i*step+IntPtr.Size);if(g!=IntPtr.Zero&&new SecurityIdentifier(g).Value=="S-1-5-32-544"&&(attr&4)!=0)return false;}
-   Marshal.FreeHGlobal(b);b=IntPtr.Zero;
-   // No privilege beyond the single ordinary traversal privilege may be enabled.
-   LastTokenStage="PRIVILEGES";b=Query(token,3);int n=Marshal.ReadInt32(b);if(n<0||n>128)return false;
-   for(int i=0;i<n;i++){IntPtr luid=IntPtr.Add(b,4+12*i);uint attrs=(uint)Marshal.ReadInt32(luid,8);if((attrs&2)!=0){uint len=128;StringBuilder name=new StringBuilder(128);if(!LookupPrivilegeNameW(null,luid,name,ref len))return false;if(name.ToString()!="SeChangeNotifyPrivilege"){string q=name.ToString();LastPrivilegeClass=(q=="SeIncreaseWorkingSetPrivilege"||q=="SeTimeZonePrivilege"||q=="SeUndockPrivilege"||q=="SeShutdownPrivilege"||q=="SeDebugPrivilege"||q=="SeImpersonatePrivilege")?q:"other";return false;}}}
+   if(!LeastPrivilege(token))return false;
    LastTokenStage="CONFORMING";return true;
   } finally {if(b!=IntPtr.Zero)Marshal.FreeHGlobal(b);if(token!=IntPtr.Zero)CloseHandle(token);if(pid!=Pid&&process!=IntPtr.Zero)CloseHandle(process);}
  }
