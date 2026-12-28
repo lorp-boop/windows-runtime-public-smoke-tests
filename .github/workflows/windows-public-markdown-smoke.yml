@@ -1,0 +1,54 @@
+name: Windows public isolated Markdown security smoke
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/windows-public-markdown-smoke.yml'
+permissions: {}
+concurrency:
+  group: public-windows-markdown-smoke
+  cancel-in-progress: false
+jobs:
+  public-smoke:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Check out only this public smoke repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+      - name: Verify and materialize exact public archive data
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Hosted Windows runner required' }
+          python -I -B -S lab/markdown-smoke/bootstrap.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run only after same-container topology and hash verification
+        shell: pwsh
+        timeout-minutes: 24
+        run: |
+          & ./lab/markdown-smoke/hyperv-run.ps1
+      - name: Independently verify exact owned ID cleanup
+        if: always()
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $marker = Join-Path $env:RUNNER_TEMP 'cli-public-smoke-data/container-id.txt'
+          if (-not (Test-Path -LiteralPath $marker)) { return }
+          $id = (Get-Content -Raw -LiteralPath $marker).Trim()
+          if ($id -notmatch '^[0-9a-f]{64}$') { throw 'Unexpected cleanup identity' }
+          $config = Join-Path $env:RUNNER_TEMP ('cleanup-'+[Guid]::NewGuid().ToString('N'))
+          $null = New-Item -ItemType Directory -Path $config
+          $docker = (Get-Command docker.exe -ErrorAction Stop).Source
+          $settings = @('--config',$config,'--host','npipe:////./pipe/docker_engine')
+          $owned = @(& $docker @settings container ls -a --no-trunc --filter ('id='+$id) --format '{{.ID}}')
+          if ($LASTEXITCODE -ne 0 -or $owned.Count -gt 1) { throw 'Cannot verify owned ID' }
+          if ($owned.Count -eq 1) {
+            if ($owned[0] -cne $id) { throw 'Non-exact cleanup match' }
+            & $docker @settings container rm -f $id | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Exact owned ID cleanup failed' }
+          }
+          $remaining = @(& $docker @settings container ls -a --no-trunc --filter ('id='+$id) --format '{{.ID}}')
+          if ($LASTEXITCODE -ne 0 -or $remaining.Count -ne 0) { throw 'Exact owned ID still present or unknown' }
