@@ -323,7 +323,7 @@ try{
    }
    Write-Host ('PUBLIC_ACSTD_ENV_NET_DIAGNOSTIC_V1:'+($ev|ConvertTo-Json -Compress -Depth 5))
    $comp=[ordered]@{}
-   $compatCodes=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ETIMEDOUT','ENOSYS','ENOTSUP','ERR_CHILD_PROCESS_STDIO_MAXBUFFER','EISDIR','ENOTDIR','EBUSY','other','unexpected-result','GUEST_ONLY','GUEST_SLOT','ESCAPE','REPARSE','JUNCTION_TARGET','JUNCTION_READBACK','SYSTEM','PATH')
+   $compatCodes=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ETIMEDOUT','ENOSYS','ENOTSUP','ERR_CHILD_PROCESS_STDIO_MAXBUFFER','EISDIR','ENOTDIR','EBUSY','other','unexpected-result','not-run','output-limit','output-readback','child-not-closed','GUEST_ONLY','GUEST_SLOT','ESCAPE','REPARSE','JUNCTION_TARGET','JUNCTION_READBACK','SYSTEM','PATH')
    foreach($rec in @($a,$b)){
     $c=$rec.compatibilityResult;$safe=[ordered]@{}
     foreach($key in @('slot','defaultPipe','ownedStdio','junctionProbe','junctionCleanup','slotCleanup')){$safe[$key]=$c[$key] -is [bool] -and $c[$key]}
@@ -380,13 +380,15 @@ try{
  try{if($p){if(-not $p.HasExited){if($controls -and (Test-Path -LiteralPath $controls)){try{[IO.File]::WriteAllText((Join-Path $controls 'abort'),'stop-synthetic')}catch{}};$null=$p.WaitForExit(5000);if(-not $p.HasExited){$p.Kill($true);$null=$p.WaitForExit(12000)}};$cleanup.process=$p.HasExited;$p.Dispose()}else{$cleanup.process=$true}}catch{}
  try{if(-not $result -and $status -and (Test-Path -LiteralPath (Join-Path $status 'result.json'))){$result=Read-Json (Join-Path $status 'result.json')}}catch{}
  # Independent diagnostic-only readback. A failure before holder verification is NOT a negative test PASS.
- $diagnostic=[ordered]@{parentPhase='unknown';parentCode='unknown';childPhase='unknown';childCode='unknown';postNoCanaryReceipts=$false;postSentinelUnchanged=$false}
+ $diagnostic=[ordered]@{parentPhase='unknown';parentCode='unknown';childPhase='unknown';childCode='unknown';parentCompatStage='unknown';childCompatStage='unknown';postNoCanaryReceipts=$false;postSentinelUnchanged=$false}
  $phaseList=@('config-read','environment','own-write','file-and-module','own-read','own-write-check','readonly','outside','environment-check','redirect-writable','module-cjs','module-esm','module-json','compatibility','network','spawn-child','parent-result','child-result')
  $codeList=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ERR_MODULE_NOT_FOUND','MODULE_NOT_FOUND','ERR_UNSUPPORTED_ESM_URL_SCHEME','other')
  try{if($allowed -and (Test-Path -LiteralPath $allowed)){
   foreach($role in @('parent','child')){
    try{$f=Get-Item -LiteralPath (Join-Path $allowed ($role+'.stage')) -Force -ErrorAction Stop;if($f.Length -le 40 -and -not($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){
     $t=Get-Content -Raw -LiteralPath $f.FullName;if($t -cin $phaseList){$diagnostic[$role+'Phase']=$t}}}catch{}
+   try{$cf=Get-Item -LiteralPath (Join-Path $allowed ($role+'.compat-stage')) -Force -ErrorAction Stop;if($cf.Length -le 40 -and -not($cf.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+    $st=Get-Content -Raw -LiteralPath $cf.FullName;if($st -cin @('owned-stdio-start','owned-stdio-end','junction-start','junction-end','cleanup-start','complete')){$diagnostic[$role+'CompatStage']=$st}}}catch{}
    try{$e=Read-Json (Join-Path $allowed ($role+'.error'));if($e.phase -cin $phaseList){$diagnostic[$role+'Phase']=$e.phase};if($e.code -cin $codeList){$diagnostic[$role+'Code']=$e.code}}catch{}
   }
   $outFile=Get-Item -LiteralPath (Join-Path $allowed 'stdio-diagnostic') -Force -ErrorAction Stop

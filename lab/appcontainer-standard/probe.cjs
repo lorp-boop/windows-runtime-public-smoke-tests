@@ -74,7 +74,7 @@ async function main(){
  progress('module-esm');checks.esm=(await import(require('node:url').pathToFileURL(path.join(cfg.controls,'fixture.mjs')).href)).answer===42;
  progress('module-json');checks.json=require(path.join(cfg.controls,'fixture.json')).answer===42;
  progress('compatibility');
- const compatibilityResult=require(path.join(cfg.controls,'compat.cjs')).compatibility(cfg,role);
+ const compatibilityResult=await require(path.join(cfg.controls,'compat.cjs')).compatibility(cfg,role);
  checks.compatibilitySlot=compatibilityResult.slot;
  checks.ownedStdio=compatibilityResult.ownedStdio;
  checks.junctionProbe=compatibilityResult.junctionProbe;

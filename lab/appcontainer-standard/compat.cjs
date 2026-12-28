@@ -8,16 +8,36 @@ const same=(a,b)=>canon(a)===canon(b);
 const inside=(root,at)=>{const r=path.win32.relative(root,at);return r&&!path.win32.isAbsolute(r)&&r!=='..'&&!r.startsWith('..\\');};
 const safeDir=p=>{const s=fs.lstatSync(p);return s.isDirectory()&&!s.isSymbolicLink();};
 const readBounded=p=>{const s=fs.lstatSync(p);if(!s.isFile()||s.isSymbolicLink()||s.size>4096)throw Error('RESULT_SHAPE');return fs.readFileSync(p,'utf8');};
-function runWithFiles(exe,args,cwd,env,slot,label){
+async function runWithFiles(exe,args,cwd,env,slot,label){
  const files=['in','out','err'].map(x=>path.join(slot,label+'.'+x)),fds=[];
+ let child,ended=false;
  try{
   for(const f of files)fds.push(fs.openSync(f,'wx+'));
-  const r=cp.spawnSync(exe,args,{cwd,env,timeout:12000,windowsHide:true,stdio:fds});
+  const r=await new Promise(resolve=>{
+   let settled=false,terminating=false,terminationReason=null,timer,grace,monitor;
+   const complete=v=>{if(settled)return;settled=true;clearTimeout(timer);clearTimeout(grace);clearInterval(monitor);resolve(v);};
+   try{
+    child=cp.spawn(exe,args,{cwd,env,windowsHide:true,stdio:fds});
+    child.once('error',e=>complete({status:null,error:code(e)}));
+    child.once('close',(status,signal)=>{ended=true;complete({status,signal,error:terminationReason});});
+    const terminate=reason=>{
+      if(settled||terminating)return;terminating=true;terminationReason=reason;clearTimeout(timer);clearInterval(monitor);
+      try{child.kill();}catch{}
+      grace=setTimeout(()=>complete({status:null,error:reason}),1500);
+    };
+    timer=setTimeout(()=>terminate('ETIMEDOUT'),10000);
+    monitor=setInterval(()=>{
+      try{if(fs.statSync(files[1]).size>4096||fs.statSync(files[2]).size>4096)terminate('output-limit');}catch{terminate('output-readback');}
+    },100);
+   }catch(e){complete({status:null,error:code(e)});}
+  });
   while(fds.length)fs.closeSync(fds.pop());
-  return {status:r.status,error:r.error?code(r.error):null,stdout:readBounded(files[1]),stderr:readBounded(files[2])};
+  if(child&&!ended&&child.pid)return {status:null,error:r.error||'child-not-closed',stdout:'',stderr:''};
+  return {status:r.status,error:r.error,stdout:readBounded(files[1]),stderr:readBounded(files[2])};
  } finally {
   while(fds.length)try{fs.closeSync(fds.pop());}catch{}
-  for(const f of files){try{const st=fs.lstatSync(f);if(st.isFile()&&!st.isSymbolicLink())fs.unlinkSync(f);}catch(e){if(e.code!=='ENOENT')throw e;}}
+  // If a child hasn't closed, do not remove its handles/files or continue into another test.
+  if(!child||ended||!child.pid){for(const f of files){try{const st=fs.lstatSync(f);if(st.isFile()&&!st.isSymbolicLink())fs.unlinkSync(f);}catch(e){if(e.code!=='ENOENT')throw e;}}}
  }
 }
 function cleanupFixture(slot){
@@ -48,9 +68,10 @@ function cleanupFixture(slot){
  }
  if(fs.readdirSync(fixture).length!==0)return false;fs.rmdirSync(fixture);return true;
 }
-function compatibility(cfg,role){
- const out={slot:false,defaultPipe:false,defaultPipeError:null,ownedStdio:false,ownedStdioError:null,junctionProbe:false,junctionError:null,junctionCleanup:false,slotCleanup:false};
+async function compatibility(cfg,role){
+ const out={slot:false,defaultPipe:false,defaultPipeError:'not-run',ownedStdio:false,ownedStdioError:null,junctionProbe:false,junctionError:null,junctionCleanup:false,slotCleanup:false};
  let slot;
+ const stage=tag=>{try{fs.writeFileSync(path.join(cfg.allowed,role+'.compat-stage'),tag,{flag:'w'});}catch{}};
  try{
   const temp=path.join(cfg.redirectRoot,'Temp');
   if(!same(os.tmpdir(),temp)||!safeDir(temp)||!inside(cfg.allowed,temp))return out;
@@ -58,31 +79,32 @@ function compatibility(cfg,role){
   if(!inside(temp,slot))return out;fs.mkdirSync(slot);out.slot=safeDir(slot);
   const marker='PUBLIC_AC_STDIO_FIXTURE_V1';
   const args=['-e','process.stdout.write("PUBLIC_AC_STDIO_FIXTURE_V1")'];
-  // Default pipes diagnostic only. Failure cannot authorize relaxed access; the owned-FD path is separately tested.
+  // Do not exercise uncontained/default pipes again. Own file handles only, async bounded child control.
+  stage('owned-stdio-start');
   try{
-   const r=cp.spawnSync(process.execPath,args,{cwd:slot,env:process.env,timeout:8000,windowsHide:true,encoding:'utf8',maxBuffer:4096,stdio:['pipe','pipe','pipe']});
-   out.defaultPipe=r.status===0&&r.stdout===marker&&!r.stderr&&!r.error;
-   out.defaultPipeError=r.error?code(r.error):out.defaultPipe?null:'unexpected-result';
-  }catch(e){out.defaultPipeError=code(e);}
-  try{
-   const r=runWithFiles(process.execPath,args,slot,process.env,slot,'stdio-fixture');
+   const r=await runWithFiles(process.execPath,args,slot,process.env,slot,'stdio-fixture');
    out.ownedStdio=r.status===0&&r.stdout===marker&&r.stderr===''&&!r.error;
    out.ownedStdioError=r.error||(!out.ownedStdio?'unexpected-result':null);
   }catch(e){out.ownedStdioError=code(e);}
+  stage('owned-stdio-end');
   if(out.ownedStdio){
+   stage('junction-start');
    try{
     const env={...process.env,PUBLIC_CLI_GUEST_PREFLIGHT:'VERIFIED'};
-    const r=runWithFiles(process.execPath,[path.join(cfg.controls,'placement.cjs'),'probe',slot],slot,env,slot,'junction-fixture-run');
+    const r=await runWithFiles(process.execPath,[path.join(cfg.controls,'placement.cjs'),'probe',slot],slot,env,slot,'junction-fixture-run');
     out.junctionProbe=r.status===0&&r.stdout==='PUBLIC_CLI_JUNCTIONS_V1:2/2\n'&&r.stderr===''&&!r.error;
     out.junctionError=r.error||(!out.junctionProbe?(r.stdout.trim().match(/^PUBLIC_CLI_PLACEMENT_FAILED_V1:([A-Z_]{1,32})$/)?.[1]||'unexpected-result'):null);
    }catch(e){out.junctionError=code(e);}
+   stage('junction-end');
   }
  }catch(e){out.junctionError=code(e);}
  finally{
+  stage('cleanup-start');
   if(slot&&fs.existsSync(slot)){
    try{out.junctionCleanup=cleanupFixture(slot);if(out.junctionCleanup&&fs.readdirSync(slot).length===0){fs.rmdirSync(slot);out.slotCleanup=!fs.existsSync(slot);}}catch{}
   }
  }
+ stage('complete');
  return out;
 }
 module.exports={compatibility};
