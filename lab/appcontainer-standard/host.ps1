@@ -7,6 +7,7 @@ $admin=[Security.Principal.WindowsIdentity]::GetCurrent()
 if(-not ([Security.Principal.WindowsPrincipal]::new($admin)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'HOST_ADMIN_REQUIRED'}
 $tag=[Guid]::NewGuid().ToString('N');$username='acstd'+$tag.Substring(0,14)
 $profile='public.acfixture.'+$tag
+$stationName='PublicAc_'+$tag;$hostSession=(Get-Process -Id $PID).SessionId;$ownedStation=$null;
 $base=[IO.Path]::GetPathRoot($env:SystemRoot)
 $root=Join-Path $base ('public-acstd-'+$tag)
 $outside=Join-Path $base ('public-acstd-outside-'+$tag)
@@ -24,10 +25,10 @@ $sid=[PublicAcFixture]::Derive($profile)
 $names=@(('public-acstd-in-'+$tag),('public-acstd-out-'+$tag))
 $canaryList=[Collections.Generic.List[object]]::new()
 $userSid='';$profilePath='';$p=$null;$secret=$null;$random=$null;$result=$null
-$checks=[ordered]@{hosted=$true;account=$false;notAdmin=$false;acl=$false;lowWritable=$false;firewallBefore=$false;positiveCanaries=$false;workerStandard=$false;childToken=$false;workerGate=$false;firewallAfter=$false;noNetworkReceipts=$false;sentinelUnchanged=$false;workerResult=$false;startupSuccess=$false;cleanup=$false}
-$cleanup=[ordered]@{process=$false;profile=$false;account=$false;rules=$false;roots=$false}
+$checks=[ordered]@{hosted=$true;account=$false;notAdmin=$false;acl=$false;lowWritable=$false;firewallBefore=$false;positiveCanaries=$false;hostStation=$false;workerStandard=$false;childToken=$false;workerGate=$false;firewallAfter=$false;noNetworkReceipts=$false;sentinelUnchanged=$false;workerResult=$false;startupSuccess=$false;cleanup=$false}
+$cleanup=[ordered]@{process=$false;station=$false;profile=$false;account=$false;rules=$false;roots=$false}
 function Receipt {
- [IO.File]::WriteAllText($receipt,([ordered]@{tag=$tag;username=$username;userSid=$userSid;packageSid=$sid;profile=$profile;profilePath=$profilePath;expectedProfile=$expectedProfile;rules=$names;root=$root;outside=$outside}|ConvertTo-Json -Compress))
+ [IO.File]::WriteAllText($receipt,([ordered]@{tag=$tag;username=$username;userSid=$userSid;packageSid=$sid;profile=$profile;stationName=$stationName;profilePath=$profilePath;expectedProfile=$expectedProfile;rules=$names;root=$root;outside=$outside}|ConvertTo-Json -Compress))
 }
 Receipt
 function Find-RuleExact([string]$name,[string]$store) {
@@ -177,6 +178,11 @@ try{
  if($ip6.Count -eq 1){Add-LocalCanary ([Net.IPAddress]::Parse($ip6[0].IPAddress)) 6 'host6'}
  $checks.positiveCanaries=No-CanaryReceipts
  if(-not $checks.positiveCanaries){throw 'CANARY_BASELINE_TRAFFIC'}
+ $stage='private-station'
+ if(-not [PublicAcFixture]::StationAbsent($stationName)){throw 'STATION_COLLISION'}
+ $ownedStation=[PublicAcFixture+OwnedDesktop]::new($stationName,$userSid,$sid)
+ $checks.hostStation=$ownedStation.Verified
+ if(-not $checks.hostStation){throw 'STATION_UNVERIFIED'}
  $stage='bootstrap'
  $exe=(Get-Process -Id $PID).Path
  if((Get-AuthenticodeSignature -LiteralPath $exe).Status -ne 'Valid' -or [IO.Path]::GetFileName($exe) -ine 'pwsh.exe'){throw 'BOOTSTRAP_BINARY'}
@@ -186,7 +192,7 @@ try{
  foreach($kv in @(@('SystemRoot',$env:SystemRoot),@('WINDIR',$env:SystemRoot),@('SystemDrive',$env:SystemDrive),@('PATH',((Join-Path $env:SystemRoot 'System32')+';'+[IO.Path]::GetDirectoryName($exe))),@('TEMP',$scratch),@('TMP',$scratch),@('COMSPEC',(Join-Path $env:SystemRoot 'System32\cmd.exe')))){
   $psi.Environment[$kv[0]]=$kv[1]
  }
- foreach($arg in @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $controls 'worker.ps1'),'-Root',$root,'-StandardSid',$userSid,'-Profile',$profile,'-PackageSid',$sid)){$psi.ArgumentList.Add($arg)}
+ foreach($arg in @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $controls 'worker.ps1'),'-Root',$root,'-StandardSid',$userSid,'-Profile',$profile,'-PackageSid',$sid,'-HostStation',$stationName,'-HostSid',$admin.User.Value,'-HostSession',[string]$hostSession)){$psi.ArgumentList.Add($arg)}
  if($psi.Environment.Count -ne 7 -or @($psi.Environment.Keys|Where-Object {$_ -match 'TOKEN|SECRET|GITHUB|ACTIONS|RUNNER|PASSWORD|API_KEY'}).Count){throw 'BOOTSTRAP_ENV'}
  $p=[Diagnostics.Process]::Start($psi)
  $psi.Password=$null;$secret.Dispose();$secret=$null
@@ -200,7 +206,7 @@ try{
  if(Test-Path -LiteralPath $readyPath){
   $ready=Read-Json $readyPath
   if($ready.workerPid -ne $p.Id -or $ready.childPid -le 0 -or $ready.childPid -eq $p.Id){throw 'WORKER_PID'}
-  $checks.workerStandard=[PublicAcFixture]::VerifyProcessIdentity([uint32]$p.Id,$userSid,'')
+  $checks.workerStandard=($p.SessionId -eq $hostSession -and [PublicAcFixture]::VerifyProcessIdentity([uint32]$p.Id,$userSid,''))
   $checks.childToken=[PublicAcFixture]::VerifyProcessIdentity([uint32]$ready.childPid,$userSid,$sid)
   $checks.workerGate=($ready.token -eq $true -and $ready.jobExact -eq $true -and $ready.privateDesktop -eq $true -and $ready.caller -eq $true -and $ready.profileMapping -eq $true -and $ready.stage -ceq 'suspended')
   if(-not($checks.workerStandard -and $checks.childToken -and $checks.workerGate -and (Verify-Firewall))){throw 'HOST_PRE_ADMISSION'}
@@ -219,6 +225,7 @@ try{
  if($random){[Array]::Clear($random,0,$random.Length)}
  if($secret){$secret.Dispose()}
  try{if($p){if(-not $p.HasExited){$p.Kill($true);$null=$p.WaitForExit(12000)};$cleanup.process=$p.HasExited;$p.Dispose()}else{$cleanup.process=$true}}catch{}
+ try{if($cleanup.process){if($ownedStation){$cleanup.station=$ownedStation.CloseOwned();$ownedStation.Dispose()}else{$cleanup.station=[PublicAcFixture]::StationAbsent($stationName)}}}catch{}
  foreach($c in $canaryList){try{if($c.protocol -eq 'tcp'){$c.socket.Stop()}else{$c.socket.Dispose()}}catch{}}
  try{if($cleanup.process){$cleanup.profile=Remove-OwnedProfile}}catch{}
  try{if($cleanup.process -and $userSid){$u=@(Get-LocalUser|Where-Object {$_.Name -ceq $username -and $_.SID.Value -ceq $userSid});if($u.Count -eq 1){Remove-LocalUser -SID $u[0].SID -ErrorAction Stop}}
@@ -234,7 +241,7 @@ try{
   if($result.exitCode -is [ValueType]){$safe.exitCode=$result.exitCode}
   if($result.launchWin32 -is [ValueType]){$safe.launchWin32=$result.launchWin32}
   if($result.callerWin32 -is [ValueType]){$safe.callerWin32=$result.callerWin32}
-  $known=@('SIGNED_SYSTEM_BINARY','ENV_SHAPE','PATH','SYSTEM_PROBE','JOB_CREATE','JOB_LIMIT','JOB_LIMIT_READ','JOB_LIMIT_MATCH','FIXTURE_HANDLE_FLAGS','ATTR_SIZE','ATTR_INIT','ATTR_CAPS','ATTR_HANDLE_LIST','DESKTOP_SID','DESKTOP_DESCRIPTOR','STATION_CREATE','STATION_FLAGS','STATION_VISIBLE','STATION_PREVIOUS','STATION_SELECT','DESKTOP_CREATE','STATION_RESTORE','DESKTOP_ACL','STANDARD_CALLER_TOKEN','STANDARD_CALLER_NONCONFORMING','CREATE_SUSPENDED_STANDARD','JOB_ASSIGN','TOKEN_SIZE','TOKEN_QUERY','JOB_MEMBERSHIP','TOKEN_OPEN','WORKER_PRE_ADMISSION','HOST_ADMISSION_TIMEOUT','HOST_ADMISSION_TOKEN','UNAUTHORIZED_ACCESS','IO_EXCEPTION','WIN32_EXCEPTION','UNCLASSIFIED')
+  $known=@('SIGNED_SYSTEM_BINARY','ENV_SHAPE','PATH','SYSTEM_PROBE','JOB_CREATE','JOB_LIMIT','JOB_LIMIT_READ','JOB_LIMIT_MATCH','FIXTURE_HANDLE_FLAGS','ATTR_SIZE','ATTR_INIT','ATTR_CAPS','ATTR_HANDLE_LIST','DESKTOP_SID','DESKTOP_DESCRIPTOR','STATION_CREATE','HOST_STATION_CREATE','WORKER_STATION_OPEN','WORKER_DESKTOP_OPEN','STATION_NAME','DESKTOP_SID_COLLISION','STATION_FLAGS','STATION_VISIBLE','STATION_PREVIOUS','STATION_SELECT','DESKTOP_CREATE','STATION_RESTORE','DESKTOP_ACL','STANDARD_CALLER_TOKEN','STANDARD_CALLER_NONCONFORMING','CREATE_SUSPENDED_STANDARD','JOB_ASSIGN','TOKEN_SIZE','TOKEN_QUERY','JOB_MEMBERSHIP','TOKEN_OPEN','WORKER_PRE_ADMISSION','HOST_ADMISSION_TIMEOUT','HOST_ADMISSION_TOKEN','UNAUTHORIZED_ACCESS','IO_EXCEPTION','WIN32_EXCEPTION','UNCLASSIFIED')
   if($result.errorTag -cin $known){$safe.errorTag=$result.errorTag}
   if($result.errorCode -is [ValueType]){$safe.errorCode=$result.errorCode}
  }

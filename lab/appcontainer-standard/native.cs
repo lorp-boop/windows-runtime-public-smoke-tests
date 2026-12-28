@@ -38,6 +38,7 @@ public sealed class PublicAcFixture : IDisposable {
  [DllImport("user32.dll",SetLastError=true,ExactSpelling=true)] static extern IntPtr GetProcessWindowStation();
  [DllImport("user32.dll",SetLastError=true,ExactSpelling=true)] static extern bool SetProcessWindowStation(IntPtr station);
  [DllImport("user32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern IntPtr CreateDesktopW(string name,IntPtr device,IntPtr devmode,uint flags,uint access,ref SECATTR attr);
+ [DllImport("user32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern IntPtr OpenDesktopW(string name,uint flags,bool inherit,uint access);
  [DllImport("user32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern bool GetUserObjectInformationW(IntPtr obj,int index,IntPtr info,uint len,out uint needed);
  [DllImport("user32.dll",SetLastError=true,ExactSpelling=true)] static extern bool GetUserObjectSecurity(IntPtr obj,ref uint requested,[Out] byte[] buffer,uint len,out uint needed);
  [DllImport("user32.dll",SetLastError=true,ExactSpelling=true)] static extern bool CloseDesktop(IntPtr desktop);
@@ -100,45 +101,75 @@ public sealed class PublicAcFixture : IDisposable {
    return true;
   } finally {if(b!=IntPtr.Zero)Marshal.FreeHGlobal(b);}
  }
- bool PrivateObjectAcl(IntPtr obj,string owner) {
+ static bool PrivateObjectAcl(IntPtr obj,HashSet<string> expected) {
   uint requested=4,needed;GetUserObjectSecurity(obj,ref requested,null,0,out needed);
   if(needed==0||needed>65536)return false;
   byte[] bytes=new byte[(int)needed];if(!GetUserObjectSecurity(obj,ref requested,bytes,needed,out needed))return false;
   var sd=new System.Security.AccessControl.RawSecurityDescriptor(bytes,0);
-  if((sd.ControlFlags&System.Security.AccessControl.ControlFlags.DiscretionaryAclProtected)==0||sd.DiscretionaryAcl==null||sd.DiscretionaryAcl.Count!=3)return false;
+  if((sd.ControlFlags&System.Security.AccessControl.ControlFlags.DiscretionaryAclProtected)==0||sd.DiscretionaryAcl==null||sd.DiscretionaryAcl.Count!=expected.Count)return false;
   var ids=new HashSet<string>(StringComparer.Ordinal);
   foreach(System.Security.AccessControl.GenericAce a in sd.DiscretionaryAcl){
    var ace=a as System.Security.AccessControl.CommonAce;
    if(ace==null||ace.AceQualifier!=System.Security.AccessControl.AceQualifier.AccessAllowed||ace.AccessMask==0)return false;
    ids.Add(ace.SecurityIdentifier.Value);
   }
-  return ids.SetEquals(new string[]{"S-1-5-18",owner,Sid});
+  return ids.SetEquals(expected);
  }
- string CreatePrivateDesktop() {
-  // A new, noninteractive, process-owned station; never grant rights on an existing desktop.
-  stationName="PublicAc_"+Guid.NewGuid().ToString("N");const string desktopName="Fixture";
-  string owner=WindowsIdentity.GetCurrent().User.Value;
-  if(!System.Text.RegularExpressions.Regex.IsMatch(owner,"^S-1-[0-9]+(?:-[0-9]+)+$")||!System.Text.RegularExpressions.Regex.IsMatch(Sid,"^S-1-15-2(?:-[0-9]+)+$"))throw new InvalidOperationException("DESKTOP_SID");
-  // Object-local rights only, isolated from the real interactive window station.
-  IntPtr sd;uint len;Need(ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;GA;;;SY)(A;;GA;;;"+owner+")(A;;GA;;;"+Sid+")",1,out sd,out len),"DESKTOP_DESCRIPTOR");
-  try{
-   SECATTR attr=new SECATTR{Length=(uint)Marshal.SizeOf(typeof(SECATTR)),Descriptor=sd,Inherit=false};
-   station=CreateWindowStationW(stationName,0,0x10000000,ref attr);Need(station!=IntPtr.Zero,"STATION_CREATE");
-   IntPtr flags=Marshal.AllocHGlobal(12);
-   try{uint required;Need(GetUserObjectInformationW(station,1,flags,12,out required),"STATION_FLAGS");Need((Marshal.ReadInt32(flags,8)&1)==0,"STATION_VISIBLE");}
-   finally{Marshal.FreeHGlobal(flags);}
-   IntPtr previous=GetProcessWindowStation();Need(previous!=IntPtr.Zero&&previous!=station,"STATION_PREVIOUS");
-   Need(SetProcessWindowStation(station),"STATION_SELECT");
-   try{desktop=CreateDesktopW(desktopName,IntPtr.Zero,IntPtr.Zero,0,0x10000000,ref attr);Need(desktop!=IntPtr.Zero,"DESKTOP_CREATE");}
-   finally{Need(SetProcessWindowStation(previous),"STATION_RESTORE");}
-   Need(PrivateObjectAcl(station,owner)&&PrivateObjectAcl(desktop,owner),"DESKTOP_ACL");
-   PrivateDesktopVerified=true;return stationName+"\\"+desktopName;
-  }finally{LocalFree(sd);}
+ static bool Noninteractive(IntPtr stationHandle){
+  IntPtr flags=Marshal.AllocHGlobal(12);
+  try{uint required;Need(GetUserObjectInformationW(stationHandle,1,flags,12,out required),"STATION_FLAGS");return (Marshal.ReadInt32(flags,8)&1)==0;}
+  finally{Marshal.FreeHGlobal(flags);}
+ }
+ static HashSet<string> ExactDesktopSids(string admin,string standard,string package){
+  foreach(string s in new string[]{admin,standard})if(!System.Text.RegularExpressions.Regex.IsMatch(s,"^S-1-5-21(?:-[0-9]+){4}$"))throw new InvalidOperationException("DESKTOP_SID");
+  if(!System.Text.RegularExpressions.Regex.IsMatch(package,"^S-1-15-2(?:-[0-9]+)+$"))throw new InvalidOperationException("DESKTOP_SID");
+  var ids=new HashSet<string>(new string[]{"S-1-5-18",admin,standard,package},StringComparer.Ordinal);
+  if(ids.Count!=4)throw new InvalidOperationException("DESKTOP_SID_COLLISION");return ids;
+ }
+ // Only host creates a new station. The standard account receives access to these two unique
+ // synthetic objects, never a privilege or any access on an existing interactive desktop.
+ public sealed class OwnedDesktop : IDisposable {
+   IntPtr ownStation,ownDesktop;string name;public bool Verified {get;private set;}
+   public OwnedDesktop(string uniqueName,string standard,string package){
+    if(!System.Text.RegularExpressions.Regex.IsMatch(uniqueName,"^PublicAc_[a-f0-9]{32}$")||!StationAbsent(uniqueName))throw new InvalidOperationException("STATION_COLLISION");
+    name=uniqueName;string admin=WindowsIdentity.GetCurrent().User.Value;
+    var ids=ExactDesktopSids(admin,standard,package);
+    IntPtr sd;uint len;Need(ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;GA;;;SY)(A;;GA;;;"+admin+")(A;;GA;;;"+standard+")(A;;GA;;;"+package+")",1,out sd,out len),"DESKTOP_DESCRIPTOR");
+    try{
+     SECATTR attr=new SECATTR{Length=(uint)Marshal.SizeOf(typeof(SECATTR)),Descriptor=sd,Inherit=false};
+     ownStation=CreateWindowStationW(name,1,0x10000000,ref attr);Need(ownStation!=IntPtr.Zero,"HOST_STATION_CREATE");
+     Need(Noninteractive(ownStation),"STATION_VISIBLE");
+     IntPtr prev=GetProcessWindowStation();Need(prev!=IntPtr.Zero&&prev!=ownStation,"STATION_PREVIOUS");
+     Need(SetProcessWindowStation(ownStation),"STATION_SELECT");
+     try{ownDesktop=CreateDesktopW("Fixture",IntPtr.Zero,IntPtr.Zero,0,0x10000000,ref attr);Need(ownDesktop!=IntPtr.Zero,"DESKTOP_CREATE");}
+     finally{Need(SetProcessWindowStation(prev),"STATION_RESTORE");}
+     Need(PrivateObjectAcl(ownStation,ids)&&PrivateObjectAcl(ownDesktop,ids),"DESKTOP_ACL");Verified=true;
+    }catch{Dispose();throw;}finally{LocalFree(sd);}
+   }
+   public bool CloseOwned(){
+    if(ownDesktop!=IntPtr.Zero){if(!CloseDesktop(ownDesktop))return false;ownDesktop=IntPtr.Zero;}
+    if(ownStation!=IntPtr.Zero){if(!CloseWindowStation(ownStation))return false;ownStation=IntPtr.Zero;}
+    return StationAbsent(name);
+   }
+   public void Dispose(){CloseOwned();}
+ }
+ string UseOwnedDesktop(string name,string admin) {
+  if(!System.Text.RegularExpressions.Regex.IsMatch(name,"^PublicAc_[a-f0-9]{32}$"))throw new InvalidOperationException("STATION_NAME");
+  stationName=name;string standard=WindowsIdentity.GetCurrent().User.Value;var ids=ExactDesktopSids(admin,standard,Sid);
+  station=OpenWindowStationW(name,false,0x10000000);Need(station!=IntPtr.Zero,"WORKER_STATION_OPEN");
+  Need(Noninteractive(station),"STATION_VISIBLE");
+  IntPtr previous=GetProcessWindowStation();Need(previous!=IntPtr.Zero&&previous!=station,"STATION_PREVIOUS");
+  Need(SetProcessWindowStation(station),"STATION_SELECT");
+  try{desktop=OpenDesktopW("Fixture",0,false,0x10000000);Need(desktop!=IntPtr.Zero,"WORKER_DESKTOP_OPEN");}
+  finally{Need(SetProcessWindowStation(previous),"STATION_RESTORE");}
+  Need(PrivateObjectAcl(station,ids)&&PrivateObjectAcl(desktop,ids),"DESKTOP_ACL");
+  PrivateDesktopVerified=true;return stationName+"\\Fixture";
  }
  public bool ClosePrivateDesktop() {
+  // Worker only releases its own handles. Host and independent readback prove station destruction.
   if(desktop!=IntPtr.Zero){if(!CloseDesktop(desktop))return false;desktop=IntPtr.Zero;}
   if(station!=IntPtr.Zero){if(!CloseWindowStation(station))return false;station=IntPtr.Zero;}
-  return String.IsNullOrEmpty(stationName)||StationAbsent(stationName);
+  return true;
  }
  public static bool StationAbsent(string name){
   if(!System.Text.RegularExpressions.Regex.IsMatch(name,"^PublicAc_[a-f0-9]{32}$"))return false;
@@ -146,7 +177,7 @@ public sealed class PublicAcFixture : IDisposable {
   if(exact!=IntPtr.Zero){CloseWindowStation(exact);return false;}
   int err=Marshal.GetLastWin32Error();return err==2||err==123;
  }
- public void Launch(string exe,string probe,string cwd,string[] arguments,string[] entries,string mode) {
+ public void Launch(string exe,string probe,string cwd,string[] arguments,string[] entries,string mode,string hostStation,string hostSid) {
   if(launched||deleted)throw new InvalidOperationException("LAUNCH_ONCE");
   if(!System.IO.Path.IsPathRooted(exe)||!System.IO.Path.IsPathRooted(probe)||!System.IO.Path.IsPathRooted(cwd))throw new ArgumentException("PATH");
   // Only controller-constructed literal args, no quotes/newlines; paths quoted here.
@@ -188,7 +219,7 @@ public sealed class PublicAcFixture : IDisposable {
    Need(UpdateProcThreadAttribute(list,0,new UIntPtr(0x00020002),handleList,new IntPtr(2*IntPtr.Size),IntPtr.Zero,IntPtr.Zero),"ATTR_HANDLE_LIST");
    SIX si=new SIX();si.Startup.cb=(uint)Marshal.SizeOf(typeof(SIX));si.Attributes=list;
    si.Startup.dwFlags=0x100;si.Startup.hStdInput=source;si.Startup.hStdOutput=sink;si.Startup.hStdError=sink;
-   si.Startup.lpDesktop=CreatePrivateDesktop();
+   si.Startup.lpDesktop=UseOwnedDesktop(hostStation,hostSid);
    IntPtr caller;
    Need(OpenProcessToken(GetCurrentProcess(),0x0008,out caller),"STANDARD_CALLER_TOKEN");
    try{Need(ReadInt(caller,29)==0&&ReadInt(caller,20)==0&&LeastPrivilege(caller),"STANDARD_CALLER_NONCONFORMING");RestrictedCallerVerified=true;}
