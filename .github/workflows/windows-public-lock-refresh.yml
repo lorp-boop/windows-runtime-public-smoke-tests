@@ -1,0 +1,75 @@
+name: Refresh exact temporary public lock
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/windows-public-lock-refresh.yml'
+permissions:
+  actions: read
+jobs:
+  refresh:
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Refresh verified public lock artifact once'
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - name: Fetch only the previously authorized lock ZIP
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: lorp-boop/windows-runtime-public-smoke-tests
+          run-id: '52341334311'
+          artifact-ids: '18070460240'
+          path: ${{ runner.temp }}/exact-public-lock-refresh-input
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Verify the exact archive and member without executing or extracting other entries
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -cne 'lorp-boop/windows-runtime-public-smoke-tests') { throw 'PUBLIC_ONLY' }
+          $in = Join-Path $env:RUNNER_TEMP 'exact-public-lock-refresh-input'
+          $out = Join-Path $env:RUNNER_TEMP 'exact-public-lock-refresh-output'
+          if (Test-Path -LiteralPath $out) { throw 'OUTPUT_EXISTS' }
+          $code = @'
+          import hashlib, io, os, stat, sys, zipfile
+          from pathlib import Path
+          orig, dest = map(Path, sys.argv[1:])
+          def need(ok, tag):
+              if not ok: raise ValueError(tag)
+          def plain(path, is_dir=False):
+              st=path.lstat()
+              need(not getattr(st,"st_file_attributes",0)&0x400 and (stat.S_ISDIR if is_dir else stat.S_ISREG)(st.st_mode),"ORDINARY")
+              return st
+          plain(orig,True)
+          entries=list(orig.iterdir())
+          need(len(entries)==1,"ZIP_COUNT")
+          src=entries[0]
+          need(plain(src).st_size==233941,"ZIP_SIZE")
+          raw=src.read_bytes()
+          need(hashlib.sha256(raw).hexdigest()=="8770364752d034ac160806f2f8aca56da3400f081a2d3ca47130970d5fc06aab","ZIP_SHA")
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              members=z.infolist()
+              need(len(members)==1 and members[0].filename=="pnpm-lock.yaml" and members[0].file_size==1493071,"MEMBER")
+              need(not members[0].is_dir() and not members[0].flag_bits&1,"MEMBER_TYPE")
+              with z.open(members[0]) as member: data=member.read(1493072)
+          need(len(data)==1493071 and hashlib.sha256(data).hexdigest()=="d4c6ce449fbcf1b88a0911a92f3ffda57205d4e899993cae42807a67c42ec03b","MEMBER_SHA")
+          plain(dest.parent,True)
+          dest.mkdir()
+          target=dest/"pnpm-lock.yaml"
+          with target.open("xb") as file: file.write(data)
+          need(plain(target).st_size==len(data) and target.read_bytes()==data,"READBACK")
+          print("PUBLIC_LOCK_REFRESH_V1:PASS")
+          '@
+          python -I -B -S -c $code $in $out
+          if ($LASTEXITCODE -ne 0) { throw 'PUBLIC_LOCK_REFRESH_FAILED' }
+      - name: Keep only these same public bytes temporarily available
+        timeout-minutes: 3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: public-candidate-lock-cli-markdown-refresh
+          path: ${{ runner.temp }}/exact-public-lock-refresh-output/pnpm-lock.yaml
+          retention-days: 1
+          if-no-files-found: error
