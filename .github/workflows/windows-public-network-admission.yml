@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   synthetic:
-    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo synthetic two-phase network admission once'
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo synthetic boundary instrumented once'
     runs-on: windows-2025
     timeout-minutes: 18
     steps:

@@ -126,6 +126,36 @@ function Measure-Own([bool]$Physical) {
             $_ -notmatch '^(PATH|PATHEXT|COMSPEC|SYSTEMROOT|WINDIR|SYSTEMDRIVE|TEMP|TMP|USERNAME|USERDOMAIN|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS)='
         }).Count -eq 0)
     }
+
+    # Diagnostic instrumentation only: original Boolean checks and gate remain unchanged.
+    $imageEnv=@($image.Config.Env | Where-Object {$null -ne $_})
+    $containerEnv=@($seen.Config.Env | Where-Object {$null -ne $_})
+    $imageMap=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $containerMap=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $validEnv=$true
+    foreach($pair in @(@{values=$imageEnv;map=$imageMap},@{values=$containerEnv;map=$containerMap})){
+        foreach($row in $pair.values){
+            if($row -isnot [string] -or $row.IndexOf('=') -le 0){$validEnv=$false;continue}
+            $cut=$row.IndexOf('=');$key=$row.Substring(0,$cut);$value=$row.Substring($cut+1)
+            if($pair.map.ContainsKey($key)){$validEnv=$false;continue}
+            $pair.map.Add($key,$value)
+        }
+    }
+    $extra=@($containerMap.Keys | Where-Object {-not $imageMap.ContainsKey($_)})
+    $missing=@($imageMap.Keys | Where-Object {-not $containerMap.ContainsKey($_)})
+    $changed=@($containerMap.Keys | Where-Object {$imageMap.ContainsKey($_) -and $containerMap[$_] -cne $imageMap[$_]})
+    $unexpected=@($containerMap.Keys | Where-Object {$_ -notmatch '^(PATH|PATHEXT|COMSPEC|SYSTEMROOT|WINDIR|SYSTEMDRIVE|TEMP|TMP|USERNAME|USERDOMAIN|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS)$'})
+    $sensitive=@($containerMap.Keys | Where-Object {$_ -match '(?i)(TOKEN|PASSWORD|SECRET|PROXY|AUTH|CREDENTIAL|API_KEY|PRIVATE_KEY|^(?:GITHUB_|ACTIONS_|RUNNER_))'})
+    # Only names inherited exactly from the public pinned image may be named; never values,
+    # never log names of injected or suspicious variables.
+    $inheritedUnexpected=@($unexpected|Where-Object {$imageMap.ContainsKey($_) -and $containerMap[$_] -ceq $imageMap[$_] -and $_ -notin $sensitive -and $_ -match '^[A-Za-z0-9_]{1,80}$'}|Sort-Object)
+    $diag=[ordered]@{
+        phase=[string]$seen.State.Status;checks=$checks
+        bindingDetails=[ordered]@{binds=(Test-EmptyCollection $seen.HostConfig.Binds);volumesFrom=(Test-EmptyCollection $seen.HostConfig.VolumesFrom);mounts=(Test-EmptyCollection $seen.HostConfig.Mounts);volumes=(Test-EmptyCollection $seen.Config.Volumes)}
+        portDetails=[ordered]@{host=(Test-EmptyCollection $seen.HostConfig.PortBindings);observed=(Test-EmptyCollection $s.Ports);exposed=(Test-EmptyCollection $seen.Config.ExposedPorts);publishAllBoolean=($seen.HostConfig.PublishAllPorts -is [bool]);publishAllFalse=($seen.HostConfig.PublishAllPorts -eq $false)}
+        env=[ordered]@{wellFormed=$validEnv;imageCount=$imageMap.Count;containerCount=$containerMap.Count;extraCount=$extra.Count;missingCount=$missing.Count;changedCount=$changed.Count;unexpectedCount=$unexpected.Count;sensitiveNameCount=$sensitive.Count;publicImageInheritedUnexpectedNames=$inheritedUnexpected}
+    }
+    Write-Host ('PUBLIC_NET_BOUNDARY_DIAGNOSTIC_V1:'+($diag|ConvertTo-Json -Compress -Depth 6))
     $stamp=$seen.State.StartedAt
     if ($stamp -is [DateTime]) {
         $stamp=$stamp.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'",[Globalization.CultureInfo]::InvariantCulture)
