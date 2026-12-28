@@ -55,7 +55,7 @@ function Remove-DiagnosticJunction([string]$slot){
  $items=@(Get-ChildItem -LiteralPath $parent -Force)
  if($items.Count -eq 0 -and -not $script:DiagnosticLinkCreated){return 0}
  if($items.Count -ne 1 -or -not(Test-DiagnosticJunction $slot)){throw 'DIAGNOSTIC_CLEAN_IDENTITY'}
- if(-not [PublicAcFixture]::RemoveKnownJunction((Join-Path $parent 'esbuild'))){throw 'DIAGNOSTIC_CLEAN_REMOVE'}
+ if(-not [PublicAcFixture]::RemoveOwnedDiagnosticJunction((Join-Path $parent 'esbuild'))){throw 'DIAGNOSTIC_CLEAN_REMOVE'}
  if(@(Get-ChildItem -LiteralPath $parent -Force).Count -or -not(Fixed-OrdinaryDirectory $root (Join-Path $slot 'esbuild'))){throw 'DIAGNOSTIC_CLEAN_READBACK'}
  return 1
 }

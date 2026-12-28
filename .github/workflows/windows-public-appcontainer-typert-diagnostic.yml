@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   diagnostic:
-    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo public AppContainer Typert diagnostic once'
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo public AppContainer Typert diagnostic cleanup once'
     runs-on: windows-2025
     timeout-minutes: 50
     steps:

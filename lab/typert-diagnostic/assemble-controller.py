@@ -91,6 +91,12 @@ def assemble(reference, adapter, output):
         files[name] = raw
     edits = json.loads(data_file(adapter / "host-edits.json"))
     files["host.ps1"] = adapt_host(files["host.ps1"], edits)
+    # Keep the original native helper; add a separate exact diagnostic path guard.
+    raw_native = files["native.cs"].decode("utf-8")
+    native_anchor = " public static bool VerifyProcessIdentity(uint pid,string user,string app) {"
+    need(raw_native.count(native_anchor) == 1, "NATIVE_DIAGNOSTIC_ANCHOR")
+    native_method = " public static bool RemoveOwnedDiagnosticJunction(string at){\n   // Diagnostic-only exact host-owned link. No existing fixture guard is widened.\n   var m=System.Text.RegularExpressions.Regex.Match(at,@\"^[A-Za-z]:\\\\public-acstd-([a-f0-9]{32})\\\\controls\\\\typert-tools-([a-f0-9]{32})\\\\tsx\\\\node_modules\\\\esbuild$\");\n   if(!m.Success||m.Groups[1].Value!=m.Groups[2].Value)return false;\n   System.IO.FileAttributes a=System.IO.File.GetAttributes(at);\n   if((a&System.IO.FileAttributes.ReparsePoint)==0||(a&System.IO.FileAttributes.Directory)==0)return false;\n   return RemoveDirectoryW(at);\n }\n"
+    files["native.cs"] = raw_native.replace(native_anchor, native_method + native_anchor, 1).encode("utf-8")
     for src, dest in ADAPTERS.items():
         need(dest not in files, "DESTINATION_COLLISION")
         files[dest] = data_file(adapter / src)
