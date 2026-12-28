@@ -161,12 +161,22 @@ public sealed class PublicAcFixture : IDisposable {
   if(exact!=IntPtr.Zero){CloseWindowStation(exact);return false;}
   int err=Marshal.GetLastWin32Error();return err==2||err==123;
  }
- public void Launch(string exe,string probe,string cwd,string[] arguments,string[] entries) {
+ public void Launch(string exe,string probe,string cwd,string[] arguments,string[] entries,string mode) {
   if(launched||deleted)throw new InvalidOperationException("LAUNCH_ONCE");
   if(!System.IO.Path.IsPathRooted(exe)||!System.IO.Path.IsPathRooted(probe)||!System.IO.Path.IsPathRooted(cwd))throw new ArgumentException("PATH");
   // Only controller-constructed literal args, no quotes/newlines; paths quoted here.
-  StringBuilder cmd=new StringBuilder("\""+exe+"\" --preserve-symlinks --preserve-symlinks-main \""+probe+"\"");
-  foreach(string a in arguments){if(a.IndexOfAny(new char[]{'"','\r','\n','\0'})>=0||a.EndsWith("\\"))throw new ArgumentException("ARG");cmd.Append(" \"").Append(a).Append("\"");}
+  StringBuilder cmd;
+  if(mode=="system"){
+   string expected=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),"cmd.exe");
+   if(!String.Equals(exe,expected,StringComparison.OrdinalIgnoreCase)||arguments.Length!=0)throw new ArgumentException("SYSTEM_PROBE");
+   cmd=new StringBuilder("\""+exe+"\" /d /c exit 0");
+  } else if(mode=="node-version"){
+   if(!String.Equals(System.IO.Path.GetFileName(exe),"node.exe",StringComparison.OrdinalIgnoreCase)||arguments.Length!=0)throw new ArgumentException("VERSION_PROBE");
+   cmd=new StringBuilder("\""+exe+"\" --version");
+  } else if(mode=="normal"){
+   cmd=new StringBuilder("\""+exe+"\" --preserve-symlinks --preserve-symlinks-main \""+probe+"\"");
+   foreach(string a in arguments){if(a.IndexOfAny(new char[]{'"','\r','\n','\0'})>=0||a.EndsWith("\\"))throw new ArgumentException("ARG");cmd.Append(" \"").Append(a).Append("\"");}
+  } else throw new ArgumentException("PROBE_MODE");
   Array.Sort(entries,StringComparer.OrdinalIgnoreCase);
   foreach(string e in entries){if(e.IndexOf('\0')>=0||e.IndexOf('=')<=0)throw new ArgumentException("ENV");}
   IntPtr env=Marshal.StringToHGlobalUni(String.Join("\0",entries)+"\0\0");

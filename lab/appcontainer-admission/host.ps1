@@ -1,3 +1,4 @@
+param([ValidateSet('normal','system','node-version')][string]$Mode='normal')
 $ErrorActionPreference='Stop'
 if($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
    $env:GITHUB_REPOSITORY -cne 'lorp-boop/windows-runtime-public-smoke-tests' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
@@ -163,6 +164,11 @@ try{
    if($ip6.Count -eq 1){Add-LocalCanary ([Net.IPAddress]::Parse($ip6[0].IPAddress)) 6 'host6'}
    $checks.positiveCanaries=No-CanaryReceipts
    if(-not $checks.positiveCanaries){throw 'CANARY_BASELINE_TRAFFIC'}
+   if($Mode -eq 'system'){
+       $exe=Join-Path $env:SystemRoot 'System32\cmd.exe'
+       if((Get-AuthenticodeSignature -LiteralPath $exe).Status -ne 'Valid'){throw 'SYSTEM_PROBE_SIGNATURE'}
+       Write-Host 'PUBLIC_AC_SYSTEM_BINARY_V1:VALID'
+   } else {
    # Host-side acquisition of only the already authorized, pinned portable Node.
    $handler=[Net.Http.HttpClientHandler]::new();$handler.AllowAutoRedirect=$false;$handler.UseProxy=$false;$handler.UseCookies=$false
    $http=[Net.Http.HttpClient]::new($handler);$http.Timeout=[TimeSpan]::FromSeconds(60);$http.MaxResponseContentBufferSize=134217728
@@ -181,6 +187,7 @@ try{
    }finally{$zip.Dispose();$mem.Dispose()}
    if((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6'){throw 'NODE_EXE_DIGEST'}
    $checks.nodeDigest=$true
+   }
    $utf=[Text.UTF8Encoding]::new($false)
    foreach($f in @('probe.cjs','fixture.cjs','fixture.mjs','fixture.json')){
       [IO.File]::Copy((Join-Path $PSScriptRoot $f),(Join-Path $controls $f),$false)
@@ -193,7 +200,8 @@ try{
    $cfg=[ordered]@{nonce=$nonce;controls=$controls;allowed=$allowed;readOnly=$readOnly;outsideRead=$outsideRead;outsideCreate=$outsideCreate;outsideDir=$outside;environment=$envBlock;
       canaries=@($canaryList|ForEach-Object {[ordered]@{key=$_.key;protocol=$_.protocol;host=$_.host;family=$_.family;port=$_.port}})}
    $conf=Join-Path $controls 'config.json';[IO.File]::WriteAllText($conf,($cfg|ConvertTo-Json -Depth 6 -Compress),$utf)
-   $native.Launch($exe,(Join-Path $controls 'probe.cjs'),$allowed,[string[]]@($conf),[string[]]$envBlock)
+   [string[]]$argsForLaunch=@();if($Mode -eq 'normal'){$argsForLaunch=@($conf)}
+   $native.Launch($exe,(Join-Path $controls 'probe.cjs'),$allowed,[string[]]$argsForLaunch,[string[]]$envBlock,$Mode)
    $checks.privateDesktop=$native.PrivateDesktopVerified
    $checks.restrictedCaller=$native.RestrictedCallerVerified
    $tokenOk=$native.TokenConforms($native.Pid)
@@ -202,6 +210,17 @@ try{
    Write-Host ('PUBLIC_AC_TOKEN_DIAGNOSTIC_V1:'+([ordered]@{privateDesktop=$checks.privateDesktop;restrictedCaller=$checks.restrictedCaller;token=$tokenOk;tokenStage=$native.LastTokenStage;privilegeClass=$native.LastPrivilegeClass;jobCount=$beforeIds.Count;jobExact=$jobExact}|ConvertTo-Json -Compress))
    if(-not $checks.parentBeforeResume -or -not(Verify-Firewall)){throw 'PRE_ADMISSION'}
    $native.Resume()
+   if($Mode -ne 'normal'){
+      $ended=$native.Wait(10000);$code=$null
+      if($ended){$code=$native.ExitCode()}
+      $versionExact=$false;$bytes=0
+      try{$out=Get-Item -LiteralPath (Join-Path $allowed 'stdio-diagnostic') -Force;$bytes=$out.Length
+          if($bytes -le 16384 -and -not($out.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+              $versionExact=(Get-Content -Raw -LiteralPath $out.FullName).Trim() -ceq 'v24.22.3'}}catch{}
+      $checks.firewallAfter=Verify-Firewall;$checks.noNetworkReceipts=No-CanaryReceipts
+      Write-Host ('PUBLIC_AC_STARTUP_DIAGNOSTIC_V1:'+([ordered]@{mode=$Mode;exited=$ended;exitCode=$code;versionExact=$versionExact;stdioBytes=$bytes;tokenConforms=$checks.parentBeforeResume;firewall=$checks.firewallAfter;noCanaryReceipts=$checks.noNetworkReceipts}|ConvertTo-Json -Compress))
+      if(-not $ended -or -not $checks.noNetworkReceipts -or -not $checks.firewallAfter){throw 'STARTUP_DIAGNOSTIC_INCOMPLETE'}
+   } else {
    $watch=[Diagnostics.Stopwatch]::StartNew()
    $pp=Join-Path $allowed 'parent.json';$cp=Join-Path $allowed 'child.json'
    while(-not((Test-Path -LiteralPath $pp) -and (Test-Path -LiteralPath $cp))){
@@ -267,6 +286,7 @@ try{
    $checks.jobEmpty=@($native.JobIds()).Count -eq 0
    $checks.noNetworkReceipts=$checks.noNetworkReceipts -and (No-CanaryReceipts)
    if(-not $checks.normalExit -or -not $checks.jobEmpty){throw 'SYNTHETIC_EXIT'}
+   }
 } finally {
    foreach($c in $canaryList){try{if($c.protocol -eq 'tcp'){$c.socket.Stop()}else{$c.socket.Dispose()}}catch{}}
    try{if($native){Write-Receipt $folder $true $native.StationName $native.PrivateDesktopVerified;$cleanup.job=$native.StopJob();$cleanup.privateDesktop=$native.ClosePrivateDesktop()}else{$cleanup.job=$true;$cleanup.privateDesktop=$true}}catch{}
@@ -285,5 +305,6 @@ try{
    Write-Host ('PUBLIC_AC_CLEANUP_V1:'+($cleanup|ConvertTo-Json -Compress))
    Write-Host ('PUBLIC_AC_GATE_V1:'+($checks|ConvertTo-Json -Compress))
 }
+if($Mode -ne 'normal'){if(-not $checks.cleanup){throw 'STARTUP_CLEANUP_UNVERIFIED'}; Write-Host 'PUBLIC_AC_STARTUP_DIAG_ONLY_V1:COMPLETE';return}
 if(@($checks.Values|Where-Object{$_ -ne $true}).Count){throw 'APP_CONTAINER_GATE_BLOCKED'}
 Write-Host 'PUBLIC_AC_SYNTHETIC_RESULT_V1:COMPLETE'
