@@ -35,7 +35,7 @@ async function main(){
    checks[c.key]=c.protocol==='tcp'?['denied','timeout'].includes(out):['denied','submitted'].includes(out);}
  const result={nonce:cfg.nonce,role,pid:process.pid,checks,network};
  if(role==='parent'){
-   progress('spawn-child');const proc=cp.spawn(process.execPath,['--preserve-symlinks','--preserve-symlinks-main',__filename,process.argv[2],'child'],{cwd:p,env:process.env,windowsHide:true,stdio:'ignore'});
+   progress('spawn-child');const proc=cp.spawn(process.execPath,['--preserve-symlinks','--preserve-symlinks-main',__filename,process.argv[2],'child'],{cwd:p,env:process.env,windowsHide:true,stdio:[0,1,2]});
    let childFailed=false;proc.on('error',()=>{childFailed=true;});result.childPid=proc.pid||0;
    progress('parent-result');fs.writeFileSync(path.join(p,'parent.tmp'),JSON.stringify(result),{flag:'wx'});fs.renameSync(path.join(p,'parent.tmp'),path.join(p,'parent.json'));
    const start=Date.now();while(!fs.existsSync(path.join(p,'release'))&&Date.now()-start<55000&&!childFailed)await new Promise(r=>setTimeout(r,100));
