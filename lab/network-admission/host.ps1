@@ -58,6 +58,11 @@ if($free -lt (3*$layerBytes+2GB)){throw 'Insufficient space for bounded download
 $ref='mcr.microsoft.com/windows/servercore@'+$manifest.digest
 [ordered]@{hostActivated=$true;hostEditionDatacenter=$true;imageDigest=$manifest.digest;compressedLayerBytes=$layerBytes;license='Microsoft Windows Container Base Image supplemental license';nestedSupport='not yet verified'}|ConvertTo-Json -Compress
 Docker-Checked @('pull','--platform','windows/amd64',$ref)|Out-Null
+# Docker API >=1.52 omits unset image Config.Env; container inspect still requires explicit Env.
+# https://docs.docker.com/reference/api/engine/version-history/#v152-api-changes
+# https://docs.docker.com/reference/cli/docker/version/#api-version-and-version-negotiation
+$imageInspectApi=[string](Docker-Checked @('version','--format','{{.Client.APIVersion}}'))
+if ($imageInspectApi -cnotmatch '^1\.\d{2}$') {throw 'IMAGE_API_UNKNOWN'}
 $image=(Docker-Checked @('image','inspect',$ref)|ConvertFrom-Json)[0]
 if($image.Id -cne $manifest.doc.config.digest -or $image.Os -ne 'windows' -or $image.Architecture -ne 'amd64' -or $image.OsVersion -notmatch '^10\.0\.26100\.' -or $image.RepoDigests -notcontains $ref){throw 'Image identity verification failed'}
 function Test-EmptyCollection($value){
@@ -79,11 +84,11 @@ function Inspect-Own {
     return $items[0]
 }
 # Inspect only the declared image and container configuration, never the host environment.
-function Read-DeclaredEnvironment($config) {
+function Read-DeclaredEnvironment($config,[bool]$allowImageOmission=$false) {
     $map=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
     if ($config -isnot [System.Management.Automation.PSCustomObject]) {return @{valid=$false;map=$map}}
     $prop=$config.PSObject.Properties['Env']
-    if ($null -eq $prop) {return @{valid=$false;map=$map}}
+    if ($null -eq $prop) {return @{valid=$allowImageOmission;map=$map;omitted=$true}}
     $rows=$prop.Value
     if ($null -eq $rows) {return @{valid=$true;map=$map}}
     if ($rows -isnot [System.Array]) {return @{valid=$false;map=$map}}
@@ -96,8 +101,10 @@ function Read-DeclaredEnvironment($config) {
     }
     return @{valid=$true;map=$map}
 }
-function Compare-DeclaredEnvironment($imageConfig,$containerConfig) {
-    $a=Read-DeclaredEnvironment $imageConfig
+function Compare-DeclaredEnvironment($imageConfig,$containerConfig,[string]$apiVersion) {
+    # Only independently observed, documented image-inspect API versions.
+    $allowImageOmission=$apiVersion -cmatch '^1\.(52|53|54|55|56|57)$'
+    $a=Read-DeclaredEnvironment $imageConfig $allowImageOmission
     $b=Read-DeclaredEnvironment $containerConfig
     $same=$a.valid -and $b.valid -and ($a.map.Count -eq $b.map.Count)
     if ($same) {
@@ -105,7 +112,7 @@ function Compare-DeclaredEnvironment($imageConfig,$containerConfig) {
             if (-not $b.map.ContainsKey($key) -or $b.map[$key] -cne $a.map[$key]) {$same=$false;break}
         }
     }
-    return [ordered]@{imageValid=[bool]$a.valid;containerValid=[bool]$b.valid;imageCount=$a.map.Count;containerCount=$b.map.Count;exactMatch=[bool]$same}
+    return [ordered]@{imageOmitted=[bool]$a.omitted;apiVersion=$apiVersion;imageValid=[bool]$a.valid;containerValid=[bool]$b.valid;imageCount=$a.map.Count;containerCount=$b.map.Count;exactMatch=[bool]$same}
 }
 
 function Measure-Own([bool]$Physical) {
@@ -141,7 +148,7 @@ function Measure-Own([bool]$Physical) {
     foreach ($field in @('Binds','PortBindings','Privileged','PublishAllPorts','VolumesFrom')) {
         if (-not (Has-Property $seen.HostConfig $field)) { throw 'BOUNDARY_FIELDS_UNKNOWN' }
     }
-    $environmentEvidence=Compare-DeclaredEnvironment $image.Config $seen.Config
+    $environmentEvidence=Compare-DeclaredEnvironment $image.Config $seen.Config $imageInspectApi
     $checks = [ordered]@{
         hyperv=($seen.HostConfig.Isolation -ceq 'hyperv')
         user=($seen.Config.User -ceq 'ContainerUser')
@@ -155,7 +162,7 @@ function Measure-Own([bool]$Physical) {
         privilege=(($seen.HostConfig.Privileged -is [bool]) -and -not $seen.HostConfig.Privileged)
         environment=$environmentEvidence.exactMatch
     }
-    Write-Host ('PUBLIC_NET_BOUNDARY_DIAGNOSTIC_V2:'+([ordered]@{
+    Write-Host ('PUBLIC_NET_BOUNDARY_DIAGNOSTIC_V3:'+([ordered]@{
         phase=[string]$seen.State.Status;checks=$checks;env=$environmentEvidence
     }|ConvertTo-Json -Compress -Depth 4))
     $stamp=$seen.State.StartedAt
@@ -221,11 +228,12 @@ $oracle=Join-Path $PSScriptRoot 'oracle.py'
 function Read-Engine {
     $raw=Docker-Checked @('version','--format','{{json .Server}}') | ConvertFrom-Json
     $snapshot=[ordered]@{os=$raw.Os;arch=$raw.Arch;version=$raw.Version;commit=$raw.GitCommit
-        hostBuild=[Environment]::OSVersion.Version.ToString()}
+        hostBuild=[Environment]::OSVersion.Version.ToString();imageApi=[string](Docker-Checked @('version','--format','{{.Client.APIVersion}}'))}
     if ($snapshot.os -cne 'windows' -or $snapshot.arch -cne 'amd64' -or
         $snapshot.version -cnotmatch '^\d+\.\d+\.\d+(?:[-+][.a-zA-Z0-9-]+)?$' -or
         $snapshot.commit -cnotmatch '^[a-f0-9]{7,40}$' -or
         $snapshot.hostBuild -cnotmatch '^10\.0\.\d+\.\d+$') { throw 'ENGINE_PROVENANCE_UNKNOWN' }
+    if ($snapshot.imageApi -cne $imageInspectApi) {throw 'IMAGE_API_CHANGED'}
     return $snapshot
 }
 $engine=Read-Engine
