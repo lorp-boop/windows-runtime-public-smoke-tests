@@ -24,6 +24,10 @@ jobs:
         shell: pwsh
         run: |
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Hosted Windows runner required' }
+          foreach ($file in 'slice.json','vectors.json') {
+            $fixture = Join-Path 'lab/cli-proxy-smoke' $file
+            Write-Output ($file + ' SHA256 ' + (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant())
+          }
           python -I -B -S lab/cli-proxy-smoke/bootstrap.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare verified public payload without package execution
