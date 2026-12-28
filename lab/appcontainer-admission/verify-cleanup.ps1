@@ -8,19 +8,25 @@ if(-not(Test-Path -LiteralPath $path)){throw 'CLEANUP_RECEIPT_MISSING'}
 $f=Get-Item -LiteralPath $path -Force
 if($f.Length -gt 8192 -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'CLEANUP_RECEIPT_SHAPE'}
 $r=Get-Content -Raw -LiteralPath $path|ConvertFrom-Json
-if($r.tag -cnotmatch '^[a-f0-9]{32}$' -or $r.profile -cne ('public.acfixture.'+$r.tag) -or $r.sid -cnotmatch '^S-1-15-2(-\d+){7}$' -or
-   $r.root -cne (Join-Path $base ('public-ac-'+$r.tag)) -or $r.outside -cne (Join-Path $base ('public-ac-outside-'+$r.tag)) -or
-   $r.registry -cne ('HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\'+$r.sid) -or
-   @($r.rules).Count -ne 2 -or $r.rules[0] -cne ('public-ac-in-'+$r.tag) -or $r.rules[1] -cne ('public-ac-out-'+$r.tag)){throw 'CLEANUP_IDENTITY'}
+$shape=[ordered]@{
+ tag=($r.tag -cmatch '^[a-f0-9]{32}$');profile=($r.profile -ceq ('public.acfixture.'+$r.tag))
+ sid=($r.sid -cmatch '^S-1-15-2(?:-\d{1,10}){1,8}$')
+ root=($r.root -ceq (Join-Path $base ('public-ac-'+$r.tag)));outside=($r.outside -ceq (Join-Path $base ('public-ac-outside-'+$r.tag)))
+ registry=($r.registry -ceq ('HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\'+$r.sid))
+ rules=(@($r.rules).Count -eq 2 -and $r.rules[0] -ceq ('public-ac-in-'+$r.tag) -and $r.rules[1] -ceq ('public-ac-out-'+$r.tag))
+ attempt=($r.profileAttempted -is [bool])
+}
+Write-Host ('PUBLIC_AC_CLEANUP_IDENTITY_V2:'+($shape|ConvertTo-Json -Compress))
+if(@($shape.Values|Where-Object{$_ -ne $true}).Count){throw 'CLEANUP_IDENTITY'}
 Add-Type -Path (Join-Path $PSScriptRoot 'native.cs')
 if([PublicAcFixture]::Derive($r.profile) -cne $r.sid){throw 'CLEANUP_PROFILE_IDENTITY'}
 function Rule-Exists([string]$n,[string]$s) {
- try{return @(Get-NetFirewallRule -Name $n -PolicyStore $s -ErrorAction Stop).Count -ne 0}
- catch{if($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound_Name*'){return $false};throw 'CLEANUP_LOOKUP_UNKNOWN'}
+ try{return @(Get-NetFirewallRule -PolicyStore $s -ErrorAction Stop|Where-Object {$_.Name -ceq $n}).Count -ne 0}
+ catch{throw 'CLEANUP_LOOKUP_UNKNOWN'}
 }
 foreach($n in $r.rules){if((Rule-Exists $n 'PersistentStore') -or (Rule-Exists $n 'ActiveStore')){throw 'FIREWALL_RULE_REMAINS'}}
-if(-not $r.folder){throw 'CLEANUP_PROFILE_FOLDER_UNKNOWN'}
-if((Test-Path -LiteralPath $r.registry) -or (Test-Path -LiteralPath $r.folder) -or (Test-Path -LiteralPath $r.root) -or (Test-Path -LiteralPath $r.outside)){throw 'OWNED_FIXTURE_REMAINS'}
+if($r.profileAttempted -and -not $r.folder){throw 'CLEANUP_PROFILE_FOLDER_UNKNOWN'}
+if((Test-Path -LiteralPath $r.registry) -or ($r.folder -and (Test-Path -LiteralPath $r.folder)) -or (Test-Path -LiteralPath $r.root) -or (Test-Path -LiteralPath $r.outside)){throw 'OWNED_FIXTURE_REMAINS'}
 Remove-Item -LiteralPath $path -Force
 if(Test-Path -LiteralPath $path){throw 'RECEIPT_REMAINS'}
 Write-Host 'PUBLIC_AC_CLEANUP_INDEPENDENT_V1:VERIFIED'

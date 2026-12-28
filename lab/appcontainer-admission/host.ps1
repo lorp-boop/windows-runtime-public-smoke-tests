@@ -15,8 +15,8 @@ $names=@('public-ac-in-'+$tag,'public-ac-out-'+$tag)
 $sid=[PublicAcFixture]::Derive($profile)
 $registry='HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\'+$sid
 if(Test-Path -LiteralPath $registry){throw 'Profile mapping collision'}
-function Write-Receipt($folder){
-    [IO.File]::WriteAllText($receipt,([ordered]@{tag=$tag;profile=$profile;sid=$sid;registry=$registry;folder=$folder;rules=$names;root=$root;outside=$outside}|ConvertTo-Json -Compress))
+function Write-Receipt($folder,[bool]$profileAttempted=$false){
+    [IO.File]::WriteAllText($receipt,([ordered]@{tag=$tag;profile=$profile;sid=$sid;registry=$registry;folder=$folder;profileAttempted=$profileAttempted;rules=$names;root=$root;outside=$outside}|ConvertTo-Json -Compress))
 }
 Write-Receipt ''
 $native=$null;$folder='';$canaryList=[Collections.Generic.List[object]]::new()
@@ -26,8 +26,9 @@ $checks=[ordered]@{hosted=$true;profile=$false;acl=$false;lowWritable=$false;fir
   sentinelUnchanged=$false;normalExit=$false;jobEmpty=$false;cleanup=$false}
 $cleanup=[ordered]@{job=$false;profile=$false;rules=$false;roots=$false}
 function Find-RuleExact([string]$name,[string]$store) {
-   try { return @(Get-NetFirewallRule -Name $name -PolicyStore $store -ErrorAction Stop) }
-   catch {if($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound_Name*'){return @()};throw 'FIREWALL_LOOKUP_UNKNOWN'}
+   # Read only exact rule matches; a successful store query and zero matches means absent.
+   try { return @(Get-NetFirewallRule -PolicyStore $store -ErrorAction Stop|Where-Object {$_.Name -ceq $name}) }
+   catch {throw 'FIREWALL_LOOKUP_UNKNOWN'}
 }
 foreach($n in $names){if(@(Find-RuleExact $n 'PersistentStore').Count -or @(Find-RuleExact $n 'ActiveStore').Count){throw 'Rule collision'}}
 function Set-FixtureAcl([string]$path,[string]$access){
@@ -111,9 +112,10 @@ function Remove-OwnedRoot([string]$path,[string]$leaf){
  return -not(Test-Path -LiteralPath $resolved)
 }
 try{
+   Write-Receipt '' $true
    $native=[PublicAcFixture]::new($profile)
    if($native.Sid -cne $sid){throw 'PROFILE_SID'}
-   $folder=$native.ProfileFolder();Write-Receipt $folder
+   $folder=$native.ProfileFolder();Write-Receipt $folder $true
    if(-not(Test-Path -LiteralPath $registry)){throw 'PROFILE_MAPPING_UNPROVEN'}
    $checks.profile=$true
    foreach($p in @($root,$outside)){$null=New-Item -ItemType Directory -Path $p}
