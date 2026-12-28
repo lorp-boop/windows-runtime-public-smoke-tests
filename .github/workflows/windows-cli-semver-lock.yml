@@ -1,0 +1,325 @@
+name: Public CLI SemVer security lock candidate
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-cli-semver-lock.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: public-cli-semver-lock
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Confirm hosted Windows runner and synthetic filesystem fixture
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+            throw 'Not an authorized GitHub-hosted Windows runner'
+          }
+          Write-Host "Runner: $env:RUNNER_OS $env:RUNNER_ARCH; hosted"
+          Write-Host "OS version: $([Environment]::OSVersion.Version)"
+          git --version
+          if ($LASTEXITCODE -ne 0) { throw 'Git unavailable' }
+          $fixture = Join-Path $env:RUNNER_TEMP 'public-smoke-fixture'
+          New-Item -ItemType Directory -Path $fixture -ErrorAction Stop | Out-Null
+          $target = Join-Path $fixture 'target.txt'
+          $link = Join-Path $fixture 'link.txt'
+          Set-Content -LiteralPath $target -Value 'synthetic-only' -Encoding utf8 -NoNewline
+          New-Item -ItemType SymbolicLink -Path $link -Target $target -ErrorAction Stop | Out-Null
+          if ((Get-Content -LiteralPath $link -Raw) -ne 'synthetic-only') { throw 'Synthetic link read failed' }
+          if (-not ((Get-Item -LiteralPath $link).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Expected actual symbolic link'
+          }
+          Write-Host 'PASS: synthetic file and symbolic link'
+      - name: Verify pinned public source without checkout or execution
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: 'NUL'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pin = 'a27af8b2726eccfcbdbffc1c79b5100248bb81bc'
+          $expectedTree = '432f09ce4b1e2da2c51a6e1c567bf2046d992018'
+          $repo = Join-Path $env:RUNNER_TEMP 'public-upstream'
+          git init --quiet $repo
+          if ($LASTEXITCODE -ne 0) { throw 'Init failed' }
+          git -C $repo remote add origin https://github.com/deepseek-ai/deepseek-harness.git
+          if ($LASTEXITCODE -ne 0) { throw 'Remote failed' }
+          git -C $repo fetch --quiet --depth=1 --no-tags origin $pin
+          if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
+          $actual = (git -C $repo rev-parse FETCH_HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $pin) { throw 'Commit mismatch' }
+          $tree = (git -C $repo rev-parse "$pin^{tree}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $expectedTree) { throw 'Tree mismatch' }
+          $entries = @(git -C $repo ls-tree -r $pin)
+          if ($LASTEXITCODE -ne 0) { throw 'Tree inventory failed' }
+          $links = @($entries | Where-Object { $_ -match '^120000 ' })
+          Write-Host "Observed tree entries: $($entries.Count); symbolic-link entries: $($links.Count)"
+          $regular = @($entries | Where-Object { $_ -match '^100(644|755) ' })
+          if ($regular.Count -ne 26549 -or $links.Count -ne 13 -or $entries.Count -ne 26562) { throw 'Inventory mismatch' }
+          foreach ($item in @('SAFETY.md', 'package.json', 'pnpm-lock.yaml')) {
+            git -C $repo cat-file -e "${pin}:$item"
+            if ($LASTEXITCODE -ne 0) { throw "Required public file missing: $item" }
+          }
+          Write-Host "PASS: public commit $actual, tree $tree, $($entries.Count) entries, $($links.Count) link entries"
+          Write-Host 'No upstream checkout, installation, execution, secret or private project data.'
+      - name: Materialize validated public checkout and verify native links
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: 'NUL'
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pin = 'a27af8b2726eccfcbdbffc1c79b5100248bb81bc'
+          $expectedTree = '432f09ce4b1e2da2c51a6e1c567bf2046d992018'
+          $repo = Join-Path $env:RUNNER_TEMP 'public-upstream'
+          $root = [IO.Path]::GetFullPath($repo).TrimEnd('\') + '\'
+          $tree = (git -C $repo rev-parse "$pin^{tree}").Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $expectedTree) { throw 'Tree mismatch' }
+          $paths = @(git -C $repo ls-tree -r --full-tree $pin | Where-Object { $_ -match '^120000 ' } | ForEach-Object { ($_ -split "`t",2)[1] })
+          if ($LASTEXITCODE -ne 0 -or $paths.Count -ne 13) { throw 'Link inventory mismatch' }
+          foreach ($p in $paths) {
+            if ([IO.Path]::IsPathRooted($p) -or $p -match '["\\:]' -or ($p -split '/') -contains '..') { throw 'Unsafe path encoding' }
+            $target = @(git -C $repo cat-file -p ("${pin}:" + $p))
+            if ($LASTEXITCODE -ne 0 -or $target.Count -ne 1 -or [string]::IsNullOrWhiteSpace($target[0])) { throw 'Invalid link target' }
+            $relative = $target[0]
+            if ([IO.Path]::IsPathRooted($relative) -or $relative -match '[:\\]') { throw 'External link target rejected' }
+            $physical = [IO.Path]::GetFullPath((Join-Path $repo $p))
+            $resolved = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetDirectoryName($physical)) $relative))
+            if (-not $physical.StartsWith($root,[StringComparison]::OrdinalIgnoreCase) -or -not $resolved.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) { throw 'Checkout path escapes fixture root' }
+          }
+          git -C $repo config core.symlinks true
+          if ($LASTEXITCODE -ne 0) { throw 'Git local symlink configuration failed' }
+          git -C $repo config core.longpaths true
+          if ($LASTEXITCODE -ne 0) { throw 'Git local path configuration failed' }
+          git -C $repo -c core.hooksPath=NUL checkout --quiet --detach --no-recurse-submodules $pin
+          if ($LASTEXITCODE -ne 0) { throw 'Public checkout failed' }
+          $validated = 0
+          foreach ($p in $paths) {
+            $entry = Get-Item -LiteralPath (Join-Path $repo $p) -Force -ErrorAction Stop
+            if ($entry.LinkType -ne 'SymbolicLink') { throw 'Expected actual symbolic link' }
+            $expected = ((git -C $repo cat-file -p ("${pin}:" + $p)) -replace '\\','/')
+            if ($LASTEXITCODE -ne 0 -or ($entry.Target -replace '\\','/') -ne $expected) { throw 'Native symbolic link target mismatch' }
+            $validated++
+          }
+          $changes = @(git -C $repo status --porcelain --untracked-files=no)
+          if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Tracked checkout drift' }
+          Write-Host "PASS: $validated/13 public links materialized and tracked files clean. No code upstream executed."
+      - name: Verify toolchain and resolve security candidate without installing
+        id: resolve_candidate
+        timeout-minutes: 25
+        env:
+          npm_config_ignore_scripts: 'true'
+          npm_config_ignore_pnpmfile: 'true'
+          npm_config_registry: 'https://registry.npmjs.org/'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = Join-Path $env:RUNNER_TEMP 'public-upstream'
+          $lock = Join-Path $repo 'pnpm-lock.yaml'
+          if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne '88b40220178458517c960c51cecaa731983d906430e1f2ea82c61036cf7425e0') { throw 'Public lock digest mismatch' }
+          $tool = Join-Path $env:RUNNER_TEMP 'public-toolchain'
+          New-Item -ItemType Directory -Path $tool -ErrorAction Stop | Out-Null
+          $nodeZip = Join-Path $tool 'node.zip'
+          $pnpmTgz = Join-Path $tool 'pnpm.tgz'
+          Invoke-WebRequest -Uri 'https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip' -OutFile $nodeZip -MaximumRedirection 0 -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $nodeZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f') { throw 'Node archive integrity failure' }
+          Invoke-WebRequest -Uri 'https://registry.npmjs.org/pnpm/-/pnpm-11.28.5.tgz' -OutFile $pnpmTgz -MaximumRedirection 0 -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $pnpmTgz -Algorithm SHA256).Hash.ToLowerInvariant() -ne '1ef4e447a68713656064f3f174c0f44719960a043a3fe2299169d08cf1dbf8ee') { throw 'pnpm archive integrity failure' }
+          Expand-Archive -LiteralPath $nodeZip -DestinationPath $tool
+          $node = Join-Path $tool 'node-v24.22.3-win-x64\node.exe'
+          if ((Get-FileHash -LiteralPath $node -Algorithm SHA256).Hash.ToLowerInvariant() -ne '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6') { throw 'Node executable integrity failure' }
+          $entries = @(tar.exe -tf $pnpmTgz)
+          if ($LASTEXITCODE -ne 0 -or $entries.Count -lt 1) { throw 'pnpm archive listing failed' }
+          foreach ($entry in $entries) {
+            if ($entry -notmatch '^package/' -or ($entry -split '/') -contains '..' -or $entry -match '[:\\]') { throw 'Unexpected pnpm archive path' }
+          }
+          tar.exe -xzf $pnpmTgz -C $tool
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm archive extraction failed' }
+          $pnpm = Join-Path $tool 'package\bin\pnpm.cjs'
+          if ((& $node --version) -ne 'v24.22.3' -or $LASTEXITCODE -ne 0) { throw 'Node version mismatch' }
+          if ((& $node $pnpm --version) -ne '11.28.5' -or $LASTEXITCODE -ne 0) { throw 'pnpm version mismatch' }
+          Write-Host 'PASS: public lock and official pinned toolchain digests and versions.'
+          Push-Location -LiteralPath $repo
+          try {
+            # Reuse exact previously reviewed 23 overrides instead of rediscovering advisories.
+            $workspace = Join-Path $repo 'pnpm-workspace.yaml'
+            if ((Get-FileHash -LiteralPath $workspace -Algorithm SHA256).Hash.ToLowerInvariant() -ne '31683d876478508cc276b674f78c0b34bd72b85b3beb344299374ed5f273a075') { throw 'Baseline public workspace digest mismatch' }
+            $original = Get-Content -LiteralPath $workspace -Raw -Encoding utf8
+            $lines = @(
+              "  '@modelcontextprotocol/node@2.0.0': '2.1.0'"
+              "  '@modelcontextprotocol/sdk@1.31.0': '1.32.0'"
+              "  '@modelcontextprotocol/server@2.2.0': '2.3.0'"
+              "  'body-parser@2.3.0': '2.4.0'"
+              "  'cross-spawn@7.0.6': '7.1.1'"
+              "  'dompurify@3.4.16': '3.5.0'"
+              "  'es-toolkit@1.49.0': '1.53.1'"
+              "  'follow-redirects@1.16.0': '1.16.2'"
+              "  'happy-dom@20.11.6': '21.0.4'"
+              "  'hast-util-raw@9.1.1': '9.2.2'"
+              "  'http-cache-semantics@4.2.0': '4.3.0'"
+              "  'node-forge@1.4.0': '1.4.1'"
+              "  'papaparse@5.5.3': '5.7.1'"
+              "  'papaparse@5.7.0': '5.7.1'"
+              "  'parse5@8.0.1': '8.1.1'"
+              "  'tar@7.5.22': '8.1.12'"
+              "  'unzipper@0.10.14': '0.12.5'"
+              "  'vite@5.4.21': '6.4.6'"
+              "  'vite@6.4.3': '6.4.6'"
+              "  'vite@8.2.2': '8.2.6'"
+              "  'ws@8.21.0': '8.23.0'"
+              "  'ws@8.21.3': '8.23.0'"
+              "  'hast-util-raw@9.2.2>parse5': '8.1.1'"
+            )
+            if ($lines.Count -ne 23) { throw 'Prior override inventory mismatch' }
+            $marker = [regex]::new('(?m)^overrides:\s*\r?$')
+            if ($marker.Matches($original).Count -ne 1) { throw 'Overrides section not unambiguous' }
+            $changed = $marker.Replace($original,('overrides:' + "`n" + ($lines -join "`n")),1)
+            [IO.File]::WriteAllText($workspace,$changed,[Text.UTF8Encoding]::new($false))
+            if ((Get-Content -LiteralPath $workspace -Raw) -ne $changed) { throw 'Candidate override write verification failed' }
+            # Resolve metadata only; preserve existing release-age, trust, and integrity policy.
+            $env:npm_config_ignore_scripts='true'
+            $env:npm_config_ignore_pnpmfile='true'
+            & $node $pnpm --ignore-pnpmfile install --lockfile-only --no-frozen-lockfile --ignore-scripts --ignore-pnpmfile --reporter=append-only
+            if ($LASTEXITCODE -ne 0) { throw 'Candidate lock-only resolution failed; no bypass applied' }
+            $diff = @(git -C $repo diff --name-only)
+            if ($LASTEXITCODE -ne 0 -or @($diff | Where-Object { $_ -notin @('pnpm-workspace.yaml','pnpm-lock.yaml') }).Count -ne 0) { throw 'Unexpected candidate source changes' }
+            if (Test-Path -LiteralPath (Join-Path $repo 'node_modules')) { throw 'Unexpected installation during lock-only resolution' }
+            Write-Host ("Candidate lock digest: " + (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash)
+            # Preserve the exact previously audited public candidate before the one approved remediation.
+            if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'ca23b3dd0d7e443bff56edf9c792c992b3c595ae4931154500ae05c54ab65d09') { throw 'Base candidate digest drift; stop' }
+            $smithy = Invoke-RestMethod -Uri 'https://registry.npmjs.org/@smithy%2fcore/3.38.1' -MaximumRedirection 0 -TimeoutSec 30
+            if ($smithy.name -ne '@smithy/core' -or $smithy.version -ne '3.38.1' -or $smithy.license -ne 'Apache-2.0' -or $smithy.deprecated -or $smithy.dist.integrity -ne 'sha512-U/mB2XiwTLaf+NSgLSWwJfptsMT/H8aBi0aTAA/E5e2/TagFeGCqAyhKGG0w0A9IWTkm4qYEmLoD/HB6aYfnRA==' -or $smithy.dist.tarball -ne 'https://registry.npmjs.org/@smithy/core/-/core-3.38.1.tgz') { throw 'Smithy metadata gate failed' }
+            if ($changed.Contains('@smithy/core@3.35.0')) { throw 'Smithy override already present' }
+            $smithyWorkspace = $marker.Replace($changed,("overrides:" + "`n" + "  '@smithy/core@3.35.0': '3.38.1'"),1)
+            if ($smithyWorkspace -eq $changed) { throw 'No Smithy delta applied' }
+            [IO.File]::WriteAllText($workspace,$smithyWorkspace,[Text.UTF8Encoding]::new($false))
+            if ((Get-Content -LiteralPath $workspace -Raw -Encoding utf8) -ne $smithyWorkspace) { throw 'Smithy delta write verification failed' }
+            & $node $pnpm --ignore-pnpmfile install --lockfile-only --no-frozen-lockfile --ignore-scripts --ignore-pnpmfile --reporter=append-only
+            if ($LASTEXITCODE -ne 0) { throw 'Smithy lock-only resolution failed' }
+            $resolved = Get-Content -LiteralPath $lock -Raw -Encoding utf8
+            $packagesHeader = [regex]::Match($resolved, '(?m)^packages:\s*$')
+            if (-not $packagesHeader.Success -or -not $resolved.Substring($packagesHeader.Index).Contains('@smithy/core@3.38.1') -or $resolved.Substring($packagesHeader.Index).Contains('@smithy/core@3.35.0')) { throw 'Expected Smithy version transition not observed' }
+            $postDelta = @(git -C $repo diff --name-only)
+            if ($LASTEXITCODE -ne 0 -or $postDelta.Count -ne 2 -or @($postDelta | Where-Object { $_ -notin @('pnpm-workspace.yaml','pnpm-lock.yaml') }).Count -ne 0) { throw 'Unexpected candidate source changes' }
+            if (Test-Path -LiteralPath (Join-Path $repo 'node_modules')) { throw 'Unexpected installation during lock-only resolution' }
+            $smithyDigest = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($smithyDigest -ne 'f7ce67d0ec7302ff1b23dd192da41c12123254495a65026f71463c9ef928b8fb') { throw 'Smithy candidate digest mismatch; stop' }
+            # Exact public compatibility changes previously tested in isolated Hyper-V run 52311836286.
+            $proxy = Invoke-RestMethod -Uri 'https://registry.npmjs.org/https-proxy-agent/9.1.0' -MaximumRedirection 0 -TimeoutSec 30
+            if ($proxy.name -ne 'https-proxy-agent' -or $proxy.version -ne '9.1.0' -or $proxy.deprecated -or $proxy.license -ne 'MIT' -or $proxy.dist.tarball -ne 'https://registry.npmjs.org/https-proxy-agent/-/https-proxy-agent-9.1.0.tgz' -or $proxy.dist.integrity -ne 'sha512-ag87y7cJJ9/3+GxFr8Oy4O5faDsGRGnBGsJj/YjOSsSx/5eadKLYTMPlzuR6obgoCDDm0abAAZitXXQkMOPSpA==' -or $proxy.dependencies.'agent-base' -ne '9.0.0') { throw 'Proxy metadata identity changed' }
+            $base = Invoke-RestMethod -Uri 'https://registry.npmjs.org/agent-base/9.0.0' -MaximumRedirection 0 -TimeoutSec 30
+            if ($base.name -ne 'agent-base' -or $base.version -ne '9.0.0' -or $base.deprecated -or $base.license -ne 'MIT' -or $base.dist.tarball -ne 'https://registry.npmjs.org/agent-base/-/agent-base-9.0.0.tgz' -or $base.dist.integrity -ne 'sha512-TQf59BsZnytt8GdJKLPfUZ54g/iaUL2OWDSFCCvMOhsHduDQxO8xC4PNeyIkVcA5KwL2phPSv0douC0fgWzmnA==') { throw 'agent-base metadata identity changed' }
+            $patchRel = 'patches/fetch-blob@3.2.0-native-domexception.patch'
+            $patchPath = Join-Path $repo $patchRel
+            if (Test-Path -LiteralPath $patchPath) { throw 'Unexpected patch path occupied' }
+            $patchDir = Get-Item -LiteralPath (Split-Path -Parent $patchPath) -Force
+            if (-not $patchDir.PSIsContainer -or ($patchDir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe public patch parent' }
+            $patchBytes = [Convert]::FromBase64String('ZGlmZiAtLWdpdCBhL2Zyb20uanMgYi9mcm9tLmpzCi0tLSBhL2Zyb20uanMKKysrIGIvZnJvbS5qcwpAQCAtMSw1ICsxLDQgQEAKIGltcG9ydCB7IHN0YXRTeW5jLCBjcmVhdGVSZWFkU3RyZWFtLCBwcm9taXNlcyBhcyBmcyB9IGZyb20gJ25vZGU6ZnMnCiBpbXBvcnQgeyBiYXNlbmFtZSB9IGZyb20gJ25vZGU6cGF0aCcKLWltcG9ydCBET01FeGNlcHRpb24gZnJvbSAnbm9kZS1kb21leGNlcHRpb24nCiAKIGltcG9ydCBGaWxlIGZyb20gJy4vZmlsZS5qcycKQEAgLTg0LDUgKzgzLDUgQEAKICAgICBjb25zdCB7IG10aW1lTXMgfSA9IGF3YWl0IHN0YXQodGhpcy4jcGF0aCkKICAgICBpZiAobXRpbWVNcyA+IHRoaXMubGFzdE1vZGlmaWVkKSB7Ci0gICAgICB0aHJvdyBuZXcgRE9NRXhjZXB0aW9uKCdUaGUgcmVxdWVzdGVkIGZpbGUgY291bGQgbm90IGJlIHJlYWQsIHR5cGljYWxseSBkdWUgdG8gcGVybWlzc2lvbiBwcm9ibGVtcyB0aGF0IGhhdmUgb2NjdXJyZWQgYWZ0ZXIgYSByZWZlcmVuY2UgdG8gYSBmaWxlIHdhcyBhY3F1aXJlZC4nLCAnTm90UmVhZGFibGVFcnJvcicpCisgICAgICB0aHJvdyBuZXcgZ2xvYmFsVGhpcy5ET01FeGNlcHRpb24oJ1RoZSByZXF1ZXN0ZWQgZmlsZSBjb3VsZCBub3QgYmUgcmVhZCwgdHlwaWNhbGx5IGR1ZSB0byBwZXJtaXNzaW9uIHByb2JsZW1zIHRoYXQgaGF2ZSBvY2N1cnJlZCBhZnRlciBhIHJlZmVyZW5jZSB0byBhIGZpbGUgd2FzIGFjcXVpcmVkLicsICdOb3RSZWFkYWJsZUVycm9yJykKICAgICB9CiAgICAgeWllbGQgKiBjcmVhdGVSZWFkU3RyZWFtKHRoaXMuI3BhdGgsIHsKZGlmZiAtLWdpdCBhL3BhY2thZ2UuanNvbiBiL3BhY2thZ2UuanNvbgotLS0gYS9wYWNrYWdlLmpzb24KKysrIGIvcGFja2FnZS5qc29uCkBAIC01MSw1ICs1MSw0IEBACiAgICAgXSwKICAgICAiZGVwZW5kZW5jaWVzIjogewotICAgICAgICAibm9kZS1kb21leGNlcHRpb24iOiAiXjEuMC4wIiwKICAgICAgICAgIndlYi1zdHJlYW1zLXBvbHlmaWxsIjogIl4zLjAuMyIKICAgICB9Cg==')
+            if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($patchBytes)).ToLowerInvariant() -ne 'e1fe807701f3dcb52fb813d8c1968885a9bca29e0de5bd3c12cc2411b7a6f928') { throw 'Public MIT fetch-blob patch digest mismatch' }
+            $pstream = [IO.File]::Open($patchPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            try { $pstream.Write($patchBytes,0,$patchBytes.Length) } finally { $pstream.Dispose() }
+            if ((Get-FileHash -LiteralPath $patchPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e1fe807701f3dcb52fb813d8c1968885a9bca29e0de5bd3c12cc2411b7a6f928') { throw 'Patch readback mismatch' }
+            $patchMarker = [regex]::new('(?m)^patchedDependencies:\s*\r?$')
+            if ($patchMarker.Matches($smithyWorkspace).Count -ne 1 -or $smithyWorkspace.Contains('gaxios@7.1.5>https-proxy-agent') -or $smithyWorkspace.Contains('fetch-blob@3.2.0>node-domexception') -or $smithyWorkspace.Contains("'fetch-blob@3.2.0':")) { throw 'Ambiguous override/patch state' }
+            $candidateWorkspace = $marker.Replace($smithyWorkspace,("overrides:" + "`n" + "  'gaxios@7.1.5>https-proxy-agent': '9.1.0'" + "`n" + "  'fetch-blob@3.2.0>node-domexception': '-'"),1)
+            $candidateWorkspace = $patchMarker.Replace($candidateWorkspace,("patchedDependencies:" + "`n" + "  'fetch-blob@3.2.0': " + $patchRel),1)
+            [IO.File]::WriteAllText($workspace,$candidateWorkspace,[Text.UTF8Encoding]::new($false))
+            if ((Get-Content -LiteralPath $workspace -Raw -Encoding utf8) -cne $candidateWorkspace) { throw 'Candidate workspace readback mismatch' }
+            & $node $pnpm --ignore-pnpmfile install --lockfile-only --no-frozen-lockfile --ignore-scripts --ignore-pnpmfile --reporter=append-only
+            if ($LASTEXITCODE -ne 0) { throw 'Targeted compatibility lock-only resolution failed' }
+            if (Test-Path -LiteralPath (Join-Path $repo 'node_modules')) { throw 'Unexpected installation during lock-only resolution' }
+            $postDelta = @(git -C $repo diff --name-only)
+            $newFiles = @(git -C $repo ls-files --others --exclude-standard)
+            if ($LASTEXITCODE -ne 0 -or $postDelta.Count -ne 2 -or @($postDelta | Where-Object { $_ -notin @('pnpm-workspace.yaml','pnpm-lock.yaml') }).Count -ne 0 -or $newFiles.Count -ne 1 -or $newFiles[0] -cne $patchRel) { throw 'Unexpected public checkout file changes' }
+            $resolved = Get-Content -LiteralPath $lock -Raw -Encoding utf8
+            if (-not $resolved.Contains('gaxios@7.1.5>https-proxy-agent: 9.1.0') -or -not $resolved.Contains('fetch-blob@3.2.0>node-domexception:') -or -not $resolved.Contains('https-proxy-agent@9.1.0') -or -not $resolved.Contains('fetch-blob@3.2.0')) { throw 'Expected candidate selectors absent' }
+            # Reproduce the previously verified compatibility candidate, then only remediate SemVer.
+            if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne '64b87fb8e513e268cebc7cdfd03ad3eb2360ec423ed064e3c0e01a562be5e604') { throw 'Compatibility base candidate digest mismatch' }
+            $semver = @(
+              @{version='5.7.3'; integrity='sha512-kM18BPOqTi0+TB68703/GJRpAML5Me+IDQsR1J26YB3EFKKNEyHIVZuWDX7+WKQB3tHwDwgk24BfhdpWUbytvQ=='; url='https://registry.npmjs.org/semver/-/semver-5.7.3.tgz'}
+              @{version='6.3.2'; integrity='sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ=='; url='https://registry.npmjs.org/semver/-/semver-6.3.2.tgz'}
+              @{version='7.8.6'; integrity='sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw=='; url='https://registry.npmjs.org/semver/-/semver-7.8.6.tgz'}
+            )
+            foreach ($m in $semver) {
+              $v = Invoke-RestMethod -Uri ('https://registry.npmjs.org/semver/'+$m.version) -MaximumRedirection 0 -TimeoutSec 30
+              if ($v.name -ne 'semver' -or $v.version -ne $m.version -or $v.license -ne 'ISC' -or $v.deprecated -or $v.dist.tarball -ne $m.url -or $v.dist.integrity -ne $m.integrity -or $v.dependencies) { throw 'SemVer metadata mismatch' }
+            }
+            $semverLines = @(
+              "  'semver@5.7.2': '5.7.3'"
+              "  'semver@6.3.1': '6.3.2'"
+              "  'semver@7.7.4': '7.8.6'"
+              "  'semver@7.8.5': '7.8.6'"
+            )
+            if ($semverLines.Count -ne 4 -or $candidateWorkspace.Contains("'semver@5.7.2':") -or $candidateWorkspace.Contains("'semver@6.3.1':") -or $candidateWorkspace.Contains("'semver@7.7.4':") -or $candidateWorkspace.Contains("'semver@7.8.5':")) { throw 'Unexpected prior SemVer override' }
+            $semverWorkspace = $marker.Replace($candidateWorkspace,("overrides:" + "`n" + ($semverLines -join "`n")),1)
+            [IO.File]::WriteAllText($workspace,$semverWorkspace,[Text.UTF8Encoding]::new($false))
+            if ((Get-Content -LiteralPath $workspace -Raw -Encoding utf8) -cne $semverWorkspace) { throw 'SemVer workspace readback mismatch' }
+            & $node $pnpm --ignore-pnpmfile install --lockfile-only --no-frozen-lockfile --ignore-scripts --ignore-pnpmfile --reporter=append-only
+            if ($LASTEXITCODE -ne 0) { throw 'SemVer lock-only resolution failed' }
+            if (Test-Path -LiteralPath (Join-Path $repo 'node_modules')) { throw 'Unexpected installation during lock-only resolution' }
+            $postDelta = @(git -C $repo diff --name-only); $newFiles = @(git -C $repo ls-files --others --exclude-standard)
+            if ($LASTEXITCODE -ne 0 -or $postDelta.Count -ne 2 -or @($postDelta | Where-Object { $_ -notin @('pnpm-workspace.yaml','pnpm-lock.yaml') }).Count -ne 0 -or $newFiles.Count -ne 1 -or $newFiles[0] -cne $patchRel) { throw 'Unexpected revised checkout file changes' }
+            $resolved = Get-Content -LiteralPath $lock -Raw -Encoding utf8
+            $packagesHeader = [regex]::Match($resolved, '(?m)^packages:\s*$')
+            if (-not $packagesHeader.Success) { throw 'Lock package section missing' }
+            $packageText=$resolved.Substring($packagesHeader.Index)
+            foreach ($ver in @('5.7.2','6.3.1','7.7.4','7.8.5')) {
+             if ($packageText -match ('(?m)^  [''"]?semver@'+[regex]::Escape($ver)+'[''"]?\s*:')) { throw 'Vulnerable SemVer remains' }
+            }
+            foreach ($m in $semver) {
+             if ($packageText -notmatch ('(?m)^  [''"]?semver@'+[regex]::Escape($m.version)+'[''"]?\s*:') -or -not $packageText.Contains($m.integrity)) { throw 'Patched SemVer missing' }
+            }
+            $newDigest = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "SemVer candidate lock digest: $newDigest"
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "candidate_sha=$newDigest" -Encoding utf8
+            $allAfter = (& $node $pnpm --ignore-pnpmfile audit --json) -join "`n" | ConvertFrom-Json -ErrorAction Stop
+            $prodAfter = (& $node $pnpm --ignore-pnpmfile audit --prod --json) -join "`n" | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $allAfter.metadata.vulnerabilities -or $null -eq $prodAfter.metadata.vulnerabilities) { throw 'Candidate advisory evidence unavailable' }
+            Write-Host ('Candidate all counts: ' + ($allAfter.metadata.vulnerabilities | ConvertTo-Json -Compress))
+            Write-Host ('Candidate production counts: ' + ($prodAfter.metadata.vulnerabilities | ConvertTo-Json -Compress))
+            if ($allAfter.metadata.vulnerabilities.critical -or $allAfter.metadata.vulnerabilities.high -or $prodAfter.metadata.vulnerabilities.critical -or $prodAfter.metadata.vulnerabilities.high) { throw 'Residual high or critical findings; no runtime admission' }
+            Write-Host 'Candidate audit observed; no upstream code executed; no runtime admission.'
+          } finally {
+            Pop-Location
+          }
+
+      - name: Validate single public candidate lock for temporary export
+        id: public_lock_export
+        if: ${{ always() && !cancelled() && github.event_name == 'push' && github.run_attempt == 1 && github.event.head_commit.message == 'Export isolated SemVer security lock candidate once' && steps.resolve_candidate.outputs.candidate_sha != '' }}
+        env:
+          CANDIDATE_SHA: ${{ steps.resolve_candidate.outputs.candidate_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Unexpected runner' }
+          $repo = Join-Path $env:RUNNER_TEMP 'public-upstream'
+          $lock = Join-Path $repo 'pnpm-lock.yaml'
+          if (-not (Test-Path -LiteralPath $lock -PathType Leaf)) { throw 'Candidate missing' }
+          $file = Get-Item -LiteralPath $lock -Force
+          if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 16777216) { throw 'Unexpected candidate file' }
+          $candidate = $env:CANDIDATE_SHA
+          if ($candidate -notmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne $candidate) { throw 'Candidate digest differs; no export' }
+          if (Test-Path -LiteralPath (Join-Path $repo 'node_modules')) { throw 'Unexpected installation' }
+          $delta = @(git -C $repo diff --name-only)
+          $extra = @(git -C $repo ls-files --others --exclude-standard)
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 2 -or @($delta | Where-Object { $_ -notin @('pnpm-workspace.yaml','pnpm-lock.yaml') }).Count -ne 0 -or $extra.Count -ne 1 -or $extra[0] -cne 'patches/fetch-blob@3.2.0-native-domexception.patch') { throw 'Unexpected source delta' }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'ready=true' -Encoding utf8
+          Write-Host 'PASS: Targeted CLI compatibility public lock candidate; temporary export only.'
+      - name: Upload single verified public lock for one day
+        if: ${{ always() && !cancelled() && steps.public_lock_export.outputs.ready == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: public-candidate-lock-cli-semver
+          path: ${{ runner.temp }}/public-upstream/pnpm-lock.yaml
+          retention-days: 1
+          if-no-files-found: error
+          include-hidden-files: false
+          overwrite: false

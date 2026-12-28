@@ -16,7 +16,7 @@ import zipfile
 
 BASE = Path(__file__).resolve().parent
 MIB = 1024 * 1024
-SLICE_SHA = "a7764e680a478ad708052e27b50f7568863d1697a0b1771e2000fe10d2f2b26c"
+SLICE_SHA = "91e9d1a4e836f7ab95b4f76788d28eb60c3aa6a16ce0ae6c42cf1bfdfa73f738"
 
 
 def check(predicate, reason):

@@ -1,4 +1,5 @@
 name: Windows public isolated compiler smoke
+# Exact SemVer corrected candidate verification
 on:
   workflow_dispatch:
   push:
