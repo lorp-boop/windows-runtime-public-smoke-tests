@@ -1,0 +1,3 @@
+# Temporary standard-user AppContainer startup differential
+
+Public synthetic diagnostic only, on one disposable GitHub-hosted Windows VM. No package or Harness source/runtime. A distinct non-administrative local account is created, with a generated memory-only credential, and its user/profile are removed. A trusted controller uses direct CreateProcessW from that account. The child remains suspended until the host checks its identity and the package firewall. Exact Job/ACL/token and cleanup checks remain hard. This diagnostic is not full admission, network-egress proof, native desktop coverage, or compile evidence.

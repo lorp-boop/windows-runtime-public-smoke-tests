@@ -1,0 +1,46 @@
+name: Public Windows standard-user AppContainer startup diagnostic
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/windows-public-appcontainer-standard.yml'
+permissions: {}
+concurrency:
+  group: public-windows-appcontainer-admission
+  cancel-in-progress: false
+jobs:
+  standard-startup:
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo public AppContainer standard user startup once'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Fetch only the public synthetic controller
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          submodules: false
+          fetch-depth: 1
+      - name: Validate controller syntax before creating the temporary account
+        shell: pwsh
+        run: |
+          foreach ($file in @('host.ps1','worker.ps1','verify-cleanup.ps1')) {
+            $tokens=$null; $errors=$null
+            $path=Join-Path $PWD ('lab/appcontainer-standard/'+$file)
+            $null=[System.Management.Automation.Language.Parser]::ParseFile($path,[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { throw ('SYNTHETIC_AST:'+ $file + ':' + $errors.Count) }
+          }
+          Add-Type -Path './lab/appcontainer-standard/native.cs'
+          Write-Host 'PUBLIC_ACSTD_PREFLIGHT_V1:PASS'
+      - name: Test signed system binary from a temporary standard account
+        id: standard-startup
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          & ./lab/appcontainer-standard/host.ps1
+      - name: Independent cleanup readback
+        if: always() && steps.standard-startup.outcome != 'skipped'
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          & ./lab/appcontainer-standard/verify-cleanup.ps1
