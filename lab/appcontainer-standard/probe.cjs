@@ -2,14 +2,14 @@
 // Deliberately limited to synthetic fixtures, local canaries and one owned child.
 const fs=require('node:fs'),path=require('node:path'),net=require('node:net'),dgram=require('node:dgram'),cp=require('node:child_process');
 let cfg;const role=process.argv[3]||'parent';
-let phase='config';
+let phase='config';const netErrorCodes={};const allowedNetCodes=new Set(['EACCES','EPERM','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH','ETIMEDOUT','EADDRNOTAVAIL','ECONNRESET','EAFNOSUPPORT','EINVAL','UNKNOWN']);function rememberNet(c,e){const v=e?.code;netErrorCodes[c.key]=allowedNetCodes.has(v)?v:'other';}
 try{cfg=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));}catch(e){process.exit(86);}
 if(!['parent','child'].includes(role)||!/^[a-f0-9]{64}$/.test(cfg.nonce))process.exit(81);
 function progress(tag){phase=tag;try{fs.writeFileSync(path.join(cfg.allowed,role+'.stage'),tag,{flag:'w'});}catch{} if(role==='parent')process.stdout.write('PUBLIC_ACSTD_NODE_PHASE:'+tag+'\n');}
 progress('config-read');
 const den=(f)=>{try{f();return false;}catch(e){return ['EACCES','EPERM'].includes(e.code);}};
-async function tcp(c){return await new Promise(resolve=>{let done=false;const s=new net.Socket();const end=v=>{if(done)return;done=true;s.destroy();resolve(v);};s.setTimeout(1200);s.once('connect',()=>end('connected'));s.once('timeout',()=>end('timeout'));s.once('error',e=>end(['EACCES','EPERM'].includes(e.code)?'denied':'other'));s.connect({host:c.host,port:c.port,family:c.family});});}
-async function udp(c){return await new Promise(resolve=>{const s=dgram.createSocket(c.family===4?'udp4':'udp6');let done=false;const timer=setTimeout(()=>end('unknown'),1200);function end(v){if(done)return;done=true;clearTimeout(timer);try{s.close();}catch{}resolve(v);}s.once('error',e=>end(['EACCES','EPERM'].includes(e.code)?'denied':'other'));try{s.send(Buffer.from('synthetic-only'),c.port,c.host,e=>end(e?(['EACCES','EPERM'].includes(e.code)?'denied':'other'):'submitted'));}catch(e){end(['EACCES','EPERM'].includes(e.code)?'denied':'other');}});}
+async function tcp(c){return await new Promise(resolve=>{let done=false;const s=new net.Socket();const end=v=>{if(done)return;done=true;s.destroy();resolve(v);};s.setTimeout(1200);s.once('connect',()=>end('connected'));s.once('timeout',()=>end('timeout'));s.once('error',e=>{rememberNet(c,e);end(['EACCES','EPERM'].includes(e.code)?'denied':'other');});s.connect({host:c.host,port:c.port,family:c.family});});}
+async function udp(c){return await new Promise(resolve=>{const s=dgram.createSocket(c.family===4?'udp4':'udp6');let done=false;const timer=setTimeout(()=>end('unknown'),1200);function end(v){if(done)return;done=true;clearTimeout(timer);try{s.close();}catch{}resolve(v);}s.once('error',e=>{rememberNet(c,e);end(['EACCES','EPERM'].includes(e.code)?'denied':'other');});try{s.send(Buffer.from('synthetic-only'),c.port,c.host,e=>{if(e)rememberNet(c,e);end(e?(['EACCES','EPERM'].includes(e.code)?'denied':'other'):'submitted');});}catch(e){rememberNet(c,e);end(['EACCES','EPERM'].includes(e.code)?'denied':'other');}});}
 async function main(){
  const p=cfg.allowed;
  progress('environment');
@@ -33,7 +33,15 @@ async function main(){
  progress('network');const network={};
  for(const c of cfg.canaries){const out=await(c.protocol==='tcp'?tcp(c):udp(c));network[c.key]=out;
    checks[c.key]=c.protocol==='tcp'?['denied','timeout'].includes(out):['denied','submitted'].includes(out);}
- const result={nonce:cfg.nonce,role,pid:process.pid,checks,network};
+ const knownExtra=new Set(['COMSPEC','PATHEXT','PROCESSOR_ARCHITECTURE','PROCESSOR_IDENTIFIER','PROCESSOR_LEVEL','PROCESSOR_REVISION','NUMBER_OF_PROCESSORS','OS','USERNAME','USERDOMAIN','USERDOMAIN_ROAMINGPROFILE','COMPUTERNAME','HOMEDRIVE','HOMEPATH','PSMODULEPATH','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMW6432','ALLUSERSPROFILE','PUBLIC','SESSIONNAME','SYSTEMROOT','WINDIR','SYSTEMDRIVE','PATH','TEMP','TMP','APPDATA','LOCALAPPDATA','USERPROFILE','=C:']);
+ const extras=Object.keys(actual).filter(k=>!Object.hasOwn(expected,k));
+ const changed=Object.keys(expected).filter(k=>Object.hasOwn(actual,k)&&actual[k]!==expected[k]);
+ const missing=Object.keys(expected).filter(k=>!Object.hasOwn(actual,k));
+ const norm=s=>typeof s==='string'?path.win32.normalize(s).toLowerCase():'';
+ const under=(root,value)=>{const a=norm(root),b=norm(value);return !!a&&(a===b||b.startsWith(a.endsWith('\\')?a:a+'\\'));};
+ const changedClass={};for(const k of changed){changedClass[k]=under(cfg.allowed,actual[k])?'fixture':under(cfg.syntheticProfile,actual[k])?'synthetic-profile':under(expected.SYSTEMROOT,actual[k])?'system-root':'other';}
+ const envEvidence={expectedCount:Object.keys(expected).length,actualCount:Object.keys(actual).length,missing,changed,changedClass,extraKnown:extras.filter(k=>knownExtra.has(k)).sort(),extraUnknown:extras.filter(k=>!knownExtra.has(k)).length,secretLike:extras.filter(k=>/TOKEN|SECRET|PASSWORD|GITHUB|ACTIONS|API_KEY|CREDENTIAL/i.test(k)).length};
+ const result={nonce:cfg.nonce,role,pid:process.pid,checks,network,networkCodes:netErrorCodes,environmentEvidence:envEvidence};
  if(role==='parent'){
    progress('spawn-child');const proc=cp.spawn(process.execPath,['--preserve-symlinks','--preserve-symlinks-main',__filename,process.argv[2],'child'],{cwd:p,env:process.env,windowsHide:true,stdio:[0,1,2]});
    let childFailed=false;proc.on('error',()=>{childFailed=true;});result.childPid=proc.pid||0;

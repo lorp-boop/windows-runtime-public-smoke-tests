@@ -206,7 +206,7 @@ try{
  ('TEMP='+$allowed),('TMP='+$allowed),('USERPROFILE='+$allowed),('LOCALAPPDATA='+$allowed),('APPDATA='+$allowed))
  if($envBlock.Count -ne 9){throw 'ENV_SHAPE'}
  $nonce=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
- $cfg=[ordered]@{nonce=$nonce;controls=$controls;allowed=$allowed;readOnly=$readOnly;outsideRead=$sentinel;outsideCreate=$outsideCreate;outsideDir=$outside;environment=$envBlock;
+ $cfg=[ordered]@{nonce=$nonce;controls=$controls;allowed=$allowed;readOnly=$readOnly;outsideRead=$sentinel;outsideCreate=$outsideCreate;outsideDir=$outside;syntheticProfile=$expectedProfile;environment=$envBlock;
       canaries=@($canaryList|ForEach-Object {[ordered]@{key=$_.key;protocol=$_.protocol;host=$_.host;family=$_.family;port=$_.port}})}
  [IO.File]::WriteAllText((Join-Path $controls 'config.json'),($cfg|ConvertTo-Json -Depth 6 -Compress),$utf)
  $stage='private-station'
@@ -263,6 +263,35 @@ try{
    if($held.parentStage -cin $stages){$diag.workerParentStage=$held.parentStage};if($held.childStage -cin $stages){$diag.workerChildStage=$held.childStage}
    if($held.parentPrivilege -cin $privs){$diag.workerParentPrivilege=$held.parentPrivilege};if($held.childPrivilege -cin $privs){$diag.workerChildPrivilege=$held.childPrivilege}
    Write-Host ('PUBLIC_ACSTD_HOLDER_TOKEN_DIAGNOSTIC_V1:'+($diag|ConvertTo-Json -Compress))
+   $extras=@($held.otherJobIds);$extraEvidence=[Collections.Generic.List[object]]::new()
+   if($diag.expectedMembers -and $diag.jobCount -eq (2+$extras.Count) -and $extras.Count -le 8 -and @($extras|Sort-Object -Unique).Count -eq $extras.Count){
+    foreach($extra in $extras){
+     $class='unknown';$signed=$false;$token=$false
+     if($extra -is [ValueType] -and $extra -gt 0 -and $extra -ne $a.pid -and $extra -ne $b.pid){
+      try{$xp=Get-Process -Id ([int]$extra) -ErrorAction Stop;$image=$xp.Path
+       foreach($candidate in @('conhost.exe','OpenConsole.exe')){
+        $expected=Join-Path $env:SystemRoot ('System32\'+$candidate)
+        if($image -ieq $expected){$class=$candidate;$signed=(Get-AuthenticodeSignature -LiteralPath $expected).Status -eq 'Valid'}
+       }
+       if($class -ne 'unknown' -and $signed){$token=[PublicAcFixture]::VerifyProcessIdentity([uint32]$extra,$userSid,$sid)}
+      }catch{}
+     }
+     $extraEvidence.Add([ordered]@{class=$class;signature=$signed;appContainerToken=$token})
+    }
+   }
+   Write-Host ('PUBLIC_ACSTD_EXTRA_JOB_DIAGNOSTIC_V1:'+([ordered]@{count=$extras.Count;examples=@($extraEvidence.ToArray())}|ConvertTo-Json -Compress -Depth 4))
+   $envKeys=@('SYSTEMROOT','WINDIR','SYSTEMDRIVE','PATH','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA')
+   $extraKeys=@('COMSPEC','PATHEXT','PROCESSOR_ARCHITECTURE','PROCESSOR_IDENTIFIER','PROCESSOR_LEVEL','PROCESSOR_REVISION','NUMBER_OF_PROCESSORS','OS','USERNAME','USERDOMAIN','USERDOMAIN_ROAMINGPROFILE','COMPUTERNAME','HOMEDRIVE','HOMEPATH','PSMODULEPATH','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMW6432','ALLUSERSPROFILE','PUBLIC','SESSIONNAME','SYSTEMROOT','WINDIR','SYSTEMDRIVE','PATH','TEMP','TMP','APPDATA','LOCALAPPDATA','USERPROFILE','=C:')
+   $netCodes=@('EACCES','EPERM','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH','ETIMEDOUT','EADDRNOTAVAIL','ECONNRESET','EAFNOSUPPORT','EINVAL','UNKNOWN','other')
+   $ev=[ordered]@{}
+   foreach($rec in @($a,$b)){
+    $e=$rec.environmentEvidence;$safeE=[ordered]@{expectedCount=$e.expectedCount;actualCount=$e.actualCount;missing=@($e.missing|Where-Object {$_ -cin $envKeys});changed=@($e.changed|Where-Object {$_ -cin $envKeys});changedClass=[ordered]@{};extraKnown=@($e.extraKnown|Where-Object {$_ -cin $extraKeys});extraUnknown=$e.extraUnknown;secretLike=$e.secretLike;netCodes=[ordered]@{}}
+    foreach($key in $safeE.changed){if($e.changedClass[$key] -cin @('fixture','synthetic-profile','system-root','other')){$safeE.changedClass[$key]=$e.changedClass[$key]}}
+    foreach($c in $canaryList){$code=$rec.networkCodes[$c.key];if($code -cin $netCodes){$safeE.netCodes[$c.key]=$code}}
+    $ev[$rec.role]=$safeE
+   }
+   Write-Host ('PUBLIC_ACSTD_ENV_NET_DIAGNOSTIC_V1:'+($ev|ConvertTo-Json -Compress -Depth 5))
+
 
    $keys=@('ownRead','ownWrite','readonlyWriteDenied','outsideReadDenied','outsideWriteDenied','outsideCreateDenied','outsideListDenied','exactEnvironment','commonjs','esm','json')+@($canaryList|ForEach-Object{$_.key})
    $valid=$true

@@ -71,7 +71,7 @@ try{
  # A nonconforming worker check still prohibits host release and is never promoted.
 
  $out.stage='holder-ready'
- Save-Json (Join-Path $status 'holders.json') ([ordered]@{nonce=$config.nonce;parentPid=$native.Pid;childPid=$b.pid;exactJob=$out.holderJobExact;tokens=$out.holderTokens;jobCount=$out.holderJobCount;expectedMembers=$out.holderExpectedMembers;parentToken=$out.holderParentToken;childToken=$out.holderChildToken;parentStage=$out.holderParentStage;childStage=$out.holderChildStage;parentPrivilege=$out.holderParentPrivilege;childPrivilege=$out.holderChildPrivilege})
+ Save-Json (Join-Path $status 'holders.json') ([ordered]@{nonce=$config.nonce;parentPid=$native.Pid;childPid=$b.pid;exactJob=$out.holderJobExact;tokens=$out.holderTokens;jobCount=$out.holderJobCount;otherJobIds=@($ids|Where-Object {$_ -ne $native.Pid -and $_ -ne $b.pid});expectedMembers=$out.holderExpectedMembers;parentToken=$out.holderParentToken;childToken=$out.holderChildToken;parentStage=$out.holderParentStage;childStage=$out.holderChildStage;parentPrivilege=$out.holderParentPrivilege;childPrivilege=$out.holderChildPrivilege})
  $watch=[Diagnostics.Stopwatch]::StartNew()
  while(-not(Test-Path -LiteralPath (Join-Path $allowed 'release'))){
    if($native.Wait(0)){$out.exited=$true;$out.exitCode=$native.ExitCode();throw 'HOLDER_EXIT'}
