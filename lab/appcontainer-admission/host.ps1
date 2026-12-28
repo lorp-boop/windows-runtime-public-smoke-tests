@@ -204,7 +204,24 @@ try{
    $watch=[Diagnostics.Stopwatch]::StartNew()
    $pp=Join-Path $allowed 'parent.json';$cp=Join-Path $allowed 'child.json'
    while(-not((Test-Path -LiteralPath $pp) -and (Test-Path -LiteralPath $cp))){
-       if($watch.Elapsed.TotalSeconds -gt 45 -or $native.Wait(0)){throw 'HOLDER_RESULT_UNAVAILABLE'}
+       if($watch.Elapsed.TotalSeconds -gt 45 -or $native.Wait(0)){
+           $diag=[ordered]@{exited=$native.Wait(0);exitCode=$null;parentResult=(Test-Path -LiteralPath $pp);childResult=(Test-Path -LiteralPath $cp);noCanaryReceipts=(No-CanaryReceipts)}
+           if($diag.exited){$diag.exitCode=$native.ExitCode()}
+           $phases=@('config-read','environment','own-write','file-and-module','network','spawn-child','parent-result','child-result')
+           $codes=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ERR_MODULE_NOT_FOUND','MODULE_NOT_FOUND','ERR_UNSUPPORTED_ESM_URL_SCHEME','other')
+           foreach($role in @('parent','child')){
+              $d=[ordered]@{stage='unknown';errorPhase='unknown';errorCode='unknown';writeMarker=(Test-Path -LiteralPath (Join-Path $allowed ($role+'.write')))}
+              try{$sf=Get-Item -LiteralPath (Join-Path $allowed ($role+'.stage')) -Force -ErrorAction Stop
+                  if($sf.Length -le 40 -and -not($sf.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+                      $v=Get-Content -Raw -LiteralPath $sf.FullName;if($v -cin $phases){$d.stage=$v}
+                  }}catch{}
+              try{$ef=Read-FixtureJson (Join-Path $allowed ($role+'.error'))
+                  if($ef.phase -cin $phases){$d.errorPhase=$ef.phase};if($ef.code -cin $codes){$d.errorCode=$ef.code}}catch{}
+              $diag[$role]=$d
+           }
+           Write-Host ('PUBLIC_AC_HOLDER_DIAGNOSTIC_V1:'+($diag|ConvertTo-Json -Compress -Depth 4))
+           throw 'HOLDER_RESULT_UNAVAILABLE'
+       }
        Start-Sleep -Milliseconds 200
    }
    $a=Read-FixtureJson $pp;$b=Read-FixtureJson $cp
