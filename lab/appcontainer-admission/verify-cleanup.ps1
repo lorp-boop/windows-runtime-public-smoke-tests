@@ -14,12 +14,13 @@ $shape=[ordered]@{
  root=($r.root -ceq (Join-Path $base ('public-ac-'+$r.tag)));outside=($r.outside -ceq (Join-Path $base ('public-ac-outside-'+$r.tag)))
  registry=($r.registry -ceq ('HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\'+$r.sid))
  rules=(@($r.rules).Count -eq 2 -and $r.rules[0] -ceq ('public-ac-in-'+$r.tag) -and $r.rules[1] -ceq ('public-ac-out-'+$r.tag))
- attempt=($r.profileAttempted -is [bool])
+ attempt=($r.profileAttempted -is [bool]);desktop=($r.desktopVerified -is [bool] -and (-not $r.station -or $r.station -cmatch '^PublicAc_[a-f0-9]{32}$') -and (-not $r.desktopVerified -or [bool]$r.station))
 }
 Write-Host ('PUBLIC_AC_CLEANUP_IDENTITY_V2:'+($shape|ConvertTo-Json -Compress))
 if(@($shape.Values|Where-Object{$_ -ne $true}).Count){throw 'CLEANUP_IDENTITY'}
 Add-Type -Path (Join-Path $PSScriptRoot 'native.cs')
 if([PublicAcFixture]::Derive($r.profile) -cne $r.sid){throw 'CLEANUP_PROFILE_IDENTITY'}
+if($r.station -and -not [PublicAcFixture]::StationAbsent($r.station)){throw 'CLEANUP_STATION_UNPROVEN'}
 function Rule-Exists([string]$n,[string]$s) {
  try{return @(Get-NetFirewallRule -PolicyStore $s -ErrorAction Stop|Where-Object {$_.Name -ceq $n}).Count -ne 0}
  catch{throw 'CLEANUP_LOOKUP_UNKNOWN'}

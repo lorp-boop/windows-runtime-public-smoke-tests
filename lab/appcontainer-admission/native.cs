@@ -7,6 +7,7 @@ using System.Security.Principal;
 using System.Text;
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 public sealed class PublicAcFixture : IDisposable {
+ [StructLayout(LayoutKind.Sequential)] struct SECATTR {public uint Length;public IntPtr Descriptor;[MarshalAs(UnmanagedType.Bool)]public bool Inherit;}
  [StructLayout(LayoutKind.Sequential)] struct SA {public IntPtr Sid;public uint Attributes;}
  [StructLayout(LayoutKind.Sequential)] struct SC {public IntPtr Sid, Caps; public uint Count, Reserved;}
  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct SI {
@@ -29,6 +30,18 @@ public sealed class PublicAcFixture : IDisposable {
  [DllImport("kernel32.dll",ExactSpelling=true)] static extern void DeleteProcThreadAttributeList(IntPtr list);
  // Microsoft CreateRestrictedToken and CreateProcessAsUserW: restrict the current token, not another account.
  [DllImport("kernel32.dll",ExactSpelling=true)] static extern IntPtr GetCurrentProcess();
+ [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true)] static extern bool SetHandleInformation(IntPtr handle,uint mask,uint flags);
+ [DllImport("kernel32.dll",ExactSpelling=true)] static extern IntPtr LocalFree(IntPtr p);
+ [DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl,uint rev,out IntPtr desc,out uint size);
+ [DllImport("user32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern IntPtr CreateWindowStationW(string name,uint flags,uint access,ref SECATTR attr);
+ [DllImport("user32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern IntPtr OpenWindowStationW(string name,bool inherit,uint access);
+ [DllImport("user32.dll",SetLastError=true,ExactSpelling=true)] static extern IntPtr GetProcessWindowStation();
+ [DllImport("user32.dll",SetLastError=true,ExactSpelling=true)] static extern bool SetProcessWindowStation(IntPtr station);
+ [DllImport("user32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern IntPtr CreateDesktopW(string name,IntPtr device,IntPtr devmode,uint flags,uint access,ref SECATTR attr);
+ [DllImport("user32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern bool GetUserObjectInformationW(IntPtr obj,int index,IntPtr info,uint len,out uint needed);
+ [DllImport("user32.dll",SetLastError=true,ExactSpelling=true)] static extern bool GetUserObjectSecurity(IntPtr obj,ref uint requested,[Out] byte[] buffer,uint len,out uint needed);
+ [DllImport("user32.dll",SetLastError=true,ExactSpelling=true)] static extern bool CloseDesktop(IntPtr desktop);
+ [DllImport("user32.dll",SetLastError=true,ExactSpelling=true)] static extern bool CloseWindowStation(IntPtr station);
  [DllImport("advapi32.dll",SetLastError=true,ExactSpelling=true)] static extern bool CreateRestrictedToken(IntPtr existing,uint flags,uint disableCount,ref SA disable,uint deleteCount,IntPtr delete,uint restrictCount,IntPtr restrict,out IntPtr token);
  [DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern bool CreateProcessAsUserW(IntPtr token,string app,StringBuilder cmd,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr env,string cwd,ref SIX si,out PI pi);
  [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern IntPtr CreateJobObjectW(IntPtr sa,string name);
@@ -48,12 +61,14 @@ public sealed class PublicAcFixture : IDisposable {
  [DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern bool LookupPrivilegeNameW(string system,IntPtr luid,StringBuilder name,ref uint size);
  [DllImport("advapi32.dll",ExactSpelling=true)] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
  [DllImport("advapi32.dll",ExactSpelling=true)] static extern IntPtr GetSidSubAuthority(IntPtr sid,uint index);
- IntPtr profileSid,job,root,thread; string profile; bool assigned,launched,deleted;
+ IntPtr profileSid,job,root,thread,station,desktop; string profile,stationName; bool assigned,launched,deleted;
  public string Sid {get;private set;}
  public uint Pid {get;private set;}
  public string LastTokenStage {get;private set;}
  public string LastPrivilegeClass {get;private set;}
  public bool RestrictedCallerVerified {get;private set;}
+ public bool PrivateDesktopVerified {get;private set;}
+ public string StationName {get{return stationName;}}
  static void Need(bool b,string tag){if(!b)throw new InvalidOperationException(tag+":"+Marshal.GetLastWin32Error());}
  static IntPtr Query(IntPtr token,int cls) {
   uint n; GetTokenInformation(token,cls,IntPtr.Zero,0,out n);
@@ -100,6 +115,52 @@ public sealed class PublicAcFixture : IDisposable {
    IntPtr transfer=restricted;restricted=IntPtr.Zero;return transfer;
   } finally{if(sidMem!=IntPtr.Zero)Marshal.FreeHGlobal(sidMem);if(original!=IntPtr.Zero)CloseHandle(original);if(restricted!=IntPtr.Zero)CloseHandle(restricted);}
  }
+ bool PrivateObjectAcl(IntPtr obj,string owner) {
+  uint requested=4,needed;GetUserObjectSecurity(obj,ref requested,null,0,out needed);
+  if(needed==0||needed>65536)return false;
+  byte[] bytes=new byte[(int)needed];if(!GetUserObjectSecurity(obj,ref requested,bytes,needed,out needed))return false;
+  var sd=new System.Security.AccessControl.RawSecurityDescriptor(bytes,0);
+  if((sd.ControlFlags&System.Security.AccessControl.ControlFlags.DiscretionaryAclProtected)==0||sd.DiscretionaryAcl==null||sd.DiscretionaryAcl.Count!=3)return false;
+  var ids=new HashSet<string>(StringComparer.Ordinal);
+  foreach(System.Security.AccessControl.GenericAce a in sd.DiscretionaryAcl){
+   var ace=a as System.Security.AccessControl.CommonAce;
+   if(ace==null||ace.AceQualifier!=System.Security.AccessControl.AceQualifier.AccessAllowed||ace.AccessMask==0)return false;
+   ids.Add(ace.SecurityIdentifier.Value);
+  }
+  return ids.SetEquals(new string[]{"S-1-5-18",owner,Sid});
+ }
+ string CreatePrivateDesktop() {
+  // A new, noninteractive, process-owned station; never grant rights on an existing desktop.
+  stationName="PublicAc_"+Guid.NewGuid().ToString("N");const string desktopName="Fixture";
+  string owner=WindowsIdentity.GetCurrent().User.Value;
+  if(!System.Text.RegularExpressions.Regex.IsMatch(owner,"^S-1-[0-9]+(?:-[0-9]+)+$")||!System.Text.RegularExpressions.Regex.IsMatch(Sid,"^S-1-15-2(?:-[0-9]+)+$"))throw new InvalidOperationException("DESKTOP_SID");
+  // Object-local rights only, isolated from the real interactive window station.
+  IntPtr sd;uint len;Need(ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;GA;;;SY)(A;;GA;;;"+owner+")(A;;GA;;;"+Sid+")",1,out sd,out len),"DESKTOP_DESCRIPTOR");
+  try{
+   SECATTR attr=new SECATTR{Length=(uint)Marshal.SizeOf(typeof(SECATTR)),Descriptor=sd,Inherit=false};
+   station=CreateWindowStationW(stationName,0,0x10000000,ref attr);Need(station!=IntPtr.Zero,"STATION_CREATE");
+   IntPtr flags=Marshal.AllocHGlobal(12);
+   try{uint required;Need(GetUserObjectInformationW(station,1,flags,12,out required),"STATION_FLAGS");Need((Marshal.ReadInt32(flags,8)&1)==0,"STATION_VISIBLE");}
+   finally{Marshal.FreeHGlobal(flags);}
+   IntPtr previous=GetProcessWindowStation();Need(previous!=IntPtr.Zero&&previous!=station,"STATION_PREVIOUS");
+   Need(SetProcessWindowStation(station),"STATION_SELECT");
+   try{desktop=CreateDesktopW(desktopName,IntPtr.Zero,IntPtr.Zero,0,0x10000000,ref attr);Need(desktop!=IntPtr.Zero,"DESKTOP_CREATE");}
+   finally{Need(SetProcessWindowStation(previous),"STATION_RESTORE");}
+   Need(PrivateObjectAcl(station,owner)&&PrivateObjectAcl(desktop,owner),"DESKTOP_ACL");
+   PrivateDesktopVerified=true;return stationName+"\\"+desktopName;
+  }finally{LocalFree(sd);}
+ }
+ public bool ClosePrivateDesktop() {
+  if(desktop!=IntPtr.Zero){if(!CloseDesktop(desktop))return false;desktop=IntPtr.Zero;}
+  if(station!=IntPtr.Zero){if(!CloseWindowStation(station))return false;station=IntPtr.Zero;}
+  return String.IsNullOrEmpty(stationName)||StationAbsent(stationName);
+ }
+ public static bool StationAbsent(string name){
+  if(!System.Text.RegularExpressions.Regex.IsMatch(name,"^PublicAc_[a-f0-9]{32}$"))return false;
+  IntPtr exact=OpenWindowStationW(name,false,0x00020000);
+  if(exact!=IntPtr.Zero){CloseWindowStation(exact);return false;}
+  int err=Marshal.GetLastWin32Error();return err==2||err==123;
+ }
  public void Launch(string exe,string probe,string cwd,string[] arguments,string[] entries) {
   if(launched||deleted)throw new InvalidOperationException("LAUNCH_ONCE");
   if(!System.IO.Path.IsPathRooted(exe)||!System.IO.Path.IsPathRooted(probe)||!System.IO.Path.IsPathRooted(cwd))throw new ArgumentException("PATH");
@@ -109,7 +170,7 @@ public sealed class PublicAcFixture : IDisposable {
   Array.Sort(entries,StringComparer.OrdinalIgnoreCase);
   foreach(string e in entries){if(e.IndexOf('\0')>=0||e.IndexOf('=')<=0)throw new ArgumentException("ENV");}
   IntPtr env=Marshal.StringToHGlobalUni(String.Join("\0",entries)+"\0\0");
-  IntPtr size=IntPtr.Zero,list=IntPtr.Zero,sc=IntPtr.Zero,jobSettings=IntPtr.Zero,restricted=IntPtr.Zero;bool init=false;
+  IntPtr size=IntPtr.Zero,list=IntPtr.Zero,sc=IntPtr.Zero,jobSettings=IntPtr.Zero,restricted=IntPtr.Zero,handleList=IntPtr.Zero;bool init=false;System.IO.FileStream input=null,output=null;
   try {
    job=CreateJobObjectW(IntPtr.Zero,null);Need(job!=IntPtr.Zero,"JOB_CREATE");
    JOBX x=new JOBX();x.BasicLimitInformation.LimitFlags=0x2000; // KILL_ON_JOB_CLOSE, no breakaway flags.
@@ -117,18 +178,28 @@ public sealed class PublicAcFixture : IDisposable {
    Need(SetInformationJobObject(job,9,jobSettings,(uint)z),"JOB_LIMIT");
    uint ret;Need(QueryInformationJobObject(job,9,jobSettings,(uint)z,out ret),"JOB_LIMIT_READ");
    JOBX actual=(JOBX)Marshal.PtrToStructure(jobSettings,typeof(JOBX));Need(actual.BasicLimitInformation.LimitFlags==0x2000,"JOB_LIMIT_MATCH");
-   InitializeProcThreadAttributeList(IntPtr.Zero,1,0,ref size);Need(size.ToInt64()>0&&size.ToInt64()<65536,"ATTR_SIZE");
-   list=Marshal.AllocHGlobal(size);Need(InitializeProcThreadAttributeList(list,1,0,ref size),"ATTR_INIT");init=true;
+   // Only two explicitly inherited, fixture-local synthetic handles (no inherited runner handles).
+   string stdIn=System.IO.Path.Combine(cwd,"stdin-empty"),stdOut=System.IO.Path.Combine(cwd,"stdio-diagnostic");
+   input=new System.IO.FileStream(stdIn,System.IO.FileMode.CreateNew,System.IO.FileAccess.ReadWrite,System.IO.FileShare.ReadWrite);
+   output=new System.IO.FileStream(stdOut,System.IO.FileMode.CreateNew,System.IO.FileAccess.ReadWrite,System.IO.FileShare.ReadWrite);
+   IntPtr source=input.SafeFileHandle.DangerousGetHandle(),sink=output.SafeFileHandle.DangerousGetHandle();
+   Need(SetHandleInformation(source,1,1)&&SetHandleInformation(sink,1,1),"FIXTURE_HANDLE_FLAGS");
+   InitializeProcThreadAttributeList(IntPtr.Zero,2,0,ref size);Need(size.ToInt64()>0&&size.ToInt64()<65536,"ATTR_SIZE");
+   list=Marshal.AllocHGlobal(size);Need(InitializeProcThreadAttributeList(list,2,0,ref size),"ATTR_INIT");init=true;
    SC caps=new SC{Sid=profileSid,Caps=IntPtr.Zero,Count=0,Reserved=0};int capSize=Marshal.SizeOf(typeof(SC));
    sc=Marshal.AllocHGlobal(capSize);Marshal.StructureToPtr(caps,sc,false);
    Need(UpdateProcThreadAttribute(list,0,new UIntPtr(0x00020009),sc,new IntPtr(capSize),IntPtr.Zero,IntPtr.Zero),"ATTR_CAPS");
+   handleList=Marshal.AllocHGlobal(2*IntPtr.Size);Marshal.WriteIntPtr(handleList,0,source);Marshal.WriteIntPtr(handleList,IntPtr.Size,sink);
+   Need(UpdateProcThreadAttribute(list,0,new UIntPtr(0x00020002),handleList,new IntPtr(2*IntPtr.Size),IntPtr.Zero,IntPtr.Zero),"ATTR_HANDLE_LIST");
    SIX si=new SIX();si.Startup.cb=(uint)Marshal.SizeOf(typeof(SIX));si.Attributes=list;
+   si.Startup.dwFlags=0x100;si.Startup.hStdInput=source;si.Startup.hStdOutput=sink;si.Startup.hStdError=sink;
+   si.Startup.lpDesktop=CreatePrivateDesktop();
    restricted=RestrictedCaller();
-   PI pi;Need(CreateProcessAsUserW(restricted,exe,cmd,IntPtr.Zero,IntPtr.Zero,false,0x08080404,env,cwd,ref si,out pi),"CREATE_SUSPENDED_RESTRICTED");
+   PI pi;Need(CreateProcessAsUserW(restricted,exe,cmd,IntPtr.Zero,IntPtr.Zero,true,0x08080404,env,cwd,ref si,out pi),"CREATE_SUSPENDED_RESTRICTED");
    root=pi.Process;thread=pi.Thread;Pid=pi.Pid;launched=true;
    if(!AssignProcessToJobObject(job,root)){TerminateProcess(root,91);throw new InvalidOperationException("JOB_ASSIGN");}
    assigned=true;
-  } finally {if(restricted!=IntPtr.Zero)CloseHandle(restricted);if(init)DeleteProcThreadAttributeList(list);if(list!=IntPtr.Zero)Marshal.FreeHGlobal(list);if(sc!=IntPtr.Zero)Marshal.FreeHGlobal(sc);if(jobSettings!=IntPtr.Zero)Marshal.FreeHGlobal(jobSettings);Marshal.FreeHGlobal(env);}
+  } finally {if(input!=null){SetHandleInformation(input.SafeFileHandle.DangerousGetHandle(),1,0);input.Dispose();}if(output!=null){SetHandleInformation(output.SafeFileHandle.DangerousGetHandle(),1,0);output.Dispose();}if(handleList!=IntPtr.Zero)Marshal.FreeHGlobal(handleList);if(restricted!=IntPtr.Zero)CloseHandle(restricted);if(init)DeleteProcThreadAttributeList(list);if(list!=IntPtr.Zero)Marshal.FreeHGlobal(list);if(sc!=IntPtr.Zero)Marshal.FreeHGlobal(sc);if(jobSettings!=IntPtr.Zero)Marshal.FreeHGlobal(jobSettings);Marshal.FreeHGlobal(env);}
  }
  public bool TokenConforms(uint pid) {
   LastTokenStage="PROCESS_OPEN";LastPrivilegeClass="none";
@@ -163,5 +234,5 @@ public sealed class PublicAcFixture : IDisposable {
  }
  public bool DeleteProfile(){if(deleted)return true;int hr=DeleteAppContainerProfile(profile);if(hr==0)deleted=true;return deleted;}
  public void Dispose(){try{if(job!=IntPtr.Zero)StopJob();}finally{if(thread!=IntPtr.Zero)CloseHandle(thread);if(root!=IntPtr.Zero)CloseHandle(root);if(job!=IntPtr.Zero)CloseHandle(job);job=thread=root=IntPtr.Zero;
-  if(profileSid!=IntPtr.Zero){FreeSid(profileSid);profileSid=IntPtr.Zero;}if(!deleted)DeleteProfile();}}
+  ClosePrivateDesktop();if(profileSid!=IntPtr.Zero){FreeSid(profileSid);profileSid=IntPtr.Zero;}if(!deleted)DeleteProfile();}}
 }

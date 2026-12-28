@@ -35,16 +35,16 @@ $names=@(New-RuleNames $tag)
 $sid=[PublicAcFixture]::Derive($profile)
 $registry='HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\'+$sid
 if(Test-Path -LiteralPath $registry){throw 'Profile mapping collision'}
-function Write-Receipt($folder,[bool]$profileAttempted=$false){
-    [IO.File]::WriteAllText($receipt,([ordered]@{tag=$tag;profile=$profile;sid=$sid;registry=$registry;folder=$folder;profileAttempted=$profileAttempted;rules=$names;root=$root;outside=$outside}|ConvertTo-Json -Compress))
+function Write-Receipt($folder,[bool]$profileAttempted=$false,[string]$station='',[bool]$desktopVerified=$false){
+    [IO.File]::WriteAllText($receipt,([ordered]@{tag=$tag;profile=$profile;sid=$sid;registry=$registry;folder=$folder;profileAttempted=$profileAttempted;station=$station;desktopVerified=$desktopVerified;rules=$names;root=$root;outside=$outside}|ConvertTo-Json -Compress))
 }
 Write-Receipt ''
 $native=$null;$folder='';$canaryList=[Collections.Generic.List[object]]::new()
 $checks=[ordered]@{hosted=$true;profile=$false;acl=$false;lowWritable=$false;firewallBefore=$false;
-  positiveCanaries=$false;nodeDigest=$false;restrictedCaller=$false;parentBeforeResume=$false;rootChildExact=$false;
+  positiveCanaries=$false;nodeDigest=$false;privateDesktop=$false;restrictedCaller=$false;parentBeforeResume=$false;rootChildExact=$false;
   rootChildTokens=$false;syntheticChecks=$false;noNetworkReceipts=$false;firewallAfter=$false;
   sentinelUnchanged=$false;normalExit=$false;jobEmpty=$false;cleanup=$false}
-$cleanup=[ordered]@{job=$false;profile=$false;rules=$false;roots=$false}
+$cleanup=[ordered]@{job=$false;privateDesktop=$false;profile=$false;rules=$false;roots=$false}
 function Find-RuleExact([string]$name,[string]$store) {
    # Read only exact rule matches; a successful store query and zero matches means absent.
    try { return @(Get-NetFirewallRule -PolicyStore $store -ErrorAction Stop|Where-Object {$_.Name -ceq $name}) }
@@ -194,11 +194,12 @@ try{
       canaries=@($canaryList|ForEach-Object {[ordered]@{key=$_.key;protocol=$_.protocol;host=$_.host;family=$_.family;port=$_.port}})}
    $conf=Join-Path $controls 'config.json';[IO.File]::WriteAllText($conf,($cfg|ConvertTo-Json -Depth 6 -Compress),$utf)
    $native.Launch($exe,(Join-Path $controls 'probe.cjs'),$allowed,[string[]]@($conf),[string[]]$envBlock)
+   $checks.privateDesktop=$native.PrivateDesktopVerified
    $checks.restrictedCaller=$native.RestrictedCallerVerified
    $tokenOk=$native.TokenConforms($native.Pid)
    $beforeIds=@($native.JobIds());$jobExact=$beforeIds.Count -eq 1 -and $beforeIds[0] -eq $native.Pid
-   $checks.parentBeforeResume=$checks.restrictedCaller -and $tokenOk -and $jobExact
-   Write-Host ('PUBLIC_AC_TOKEN_DIAGNOSTIC_V1:'+([ordered]@{restrictedCaller=$checks.restrictedCaller;token=$tokenOk;tokenStage=$native.LastTokenStage;privilegeClass=$native.LastPrivilegeClass;jobCount=$beforeIds.Count;jobExact=$jobExact}|ConvertTo-Json -Compress))
+   $checks.parentBeforeResume=$checks.privateDesktop -and $checks.restrictedCaller -and $tokenOk -and $jobExact
+   Write-Host ('PUBLIC_AC_TOKEN_DIAGNOSTIC_V1:'+([ordered]@{privateDesktop=$checks.privateDesktop;restrictedCaller=$checks.restrictedCaller;token=$tokenOk;tokenStage=$native.LastTokenStage;privilegeClass=$native.LastPrivilegeClass;jobCount=$beforeIds.Count;jobExact=$jobExact}|ConvertTo-Json -Compress))
    if(-not $checks.parentBeforeResume -or -not(Verify-Firewall)){throw 'PRE_ADMISSION'}
    $native.Resume()
    $watch=[Diagnostics.Stopwatch]::StartNew()
@@ -219,6 +220,12 @@ try{
                   if($ef.phase -cin $phases){$d.errorPhase=$ef.phase};if($ef.code -cin $codes){$d.errorCode=$ef.code}}catch{}
               $diag[$role]=$d
            }
+           try{$stdout=Get-Item -LiteralPath (Join-Path $allowed 'stdio-diagnostic') -Force -ErrorAction Stop
+             $diag.stdioBytes=$stdout.Length
+             if($stdout.Length -le 16384 -and -not($stdout.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+               $raw=Get-Content -Raw -LiteralPath $stdout.FullName
+               $diag.stdioKnown=[ordered]@{dllInit=($raw -match '0xc0000142');moduleMissing=($raw -match 'MODULE_NOT_FOUND');permission=($raw -match 'EACCES|EPERM|Access is denied')}
+             }}catch{}
            Write-Host ('PUBLIC_AC_HOLDER_DIAGNOSTIC_V1:'+($diag|ConvertTo-Json -Compress -Depth 4))
            throw 'HOLDER_RESULT_UNAVAILABLE'
        }
@@ -262,7 +269,7 @@ try{
    if(-not $checks.normalExit -or -not $checks.jobEmpty){throw 'SYNTHETIC_EXIT'}
 } finally {
    foreach($c in $canaryList){try{if($c.protocol -eq 'tcp'){$c.socket.Stop()}else{$c.socket.Dispose()}}catch{}}
-   try{if($native){$cleanup.job=$native.StopJob()}else{$cleanup.job=$true}}catch{}
+   try{if($native){Write-Receipt $folder $true $native.StationName $native.PrivateDesktopVerified;$cleanup.job=$native.StopJob();$cleanup.privateDesktop=$native.ClosePrivateDesktop()}else{$cleanup.job=$true;$cleanup.privateDesktop=$true}}catch{}
    foreach($n in $names){
       try{$r=@(Find-RuleExact $n 'PersistentStore')
           if($r.Count -eq 1 -and [string](@($r[0]|Get-NetFirewallApplicationFilter)[0].Package) -ceq $sid){Remove-NetFirewallRule -Name $n -PolicyStore PersistentStore -ErrorAction Stop}}
