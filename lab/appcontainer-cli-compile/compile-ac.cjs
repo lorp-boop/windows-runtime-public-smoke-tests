@@ -15,6 +15,8 @@ const pin = 'a27af8b2726eccfcbdbffc1c79b5100248bb81bc';
 const nodeDigest = '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6';
 let phase = 'ADMISSION';
 let diagnostic = {};
+let markerDir=null;
+function progress(next){phase=next;if(markerDir)fs.writeFileSync(path.join(markerDir,'compiler-stage-'+next+'.json'),JSON.stringify({phase:next}),{flag:'wx'});}
 
 function need(ok) {
   if (!ok) throw new Error('invariant');
@@ -93,6 +95,8 @@ async function compile(cwd, args, timeout) {
     diagnostic = {
       exit: Number.isInteger(result.status) && result.status >= 0 && result.status < 256 ? result.status : null,
       timeout: result.error?.code === 'ETIMEDOUT',
+      nativeCode: typeof result.error?.code==='string'&&/^[A-Z_]{1,40}$/.test(result.error.code)?result.error.code:null,
+      accessDenied: /EPERM|EACCES|access is denied/i.test(output),
       missingModule: /ERR_MODULE_NOT_FOUND|Cannot find module|Cannot resolve/i.test(output),
       typertAnalysis: /TypertAnalysisError|TypertEmitError/i.test(output),
       tsCodes: [...new Set(output.match(/\bTS\d{4,5}\b/g) || [])].sort().slice(0, 12),
@@ -121,7 +125,7 @@ async function main() {
   fixedFile(lock, 16 * 1024 * 1024);
   need(fileHash(lock) === layout.final_markdown_lock_sha256);
 
-  phase = 'SOURCE';
+  markerDir=slot;progress('SOURCE');
   const original = readObject(process.argv[3], 8 * 1024 * 1024);
   const products = new Set(layout.expected_products);
   need(Object.keys(original).length === 26549 && products.size === 280
@@ -131,7 +135,7 @@ async function main() {
   inspectSource(source, new Set(Object.keys(original)));
   verifySource(source, original);
 
-  phase = 'TOOLS';
+  progress('TOOLS');
   const rootPlan=plan(layout).roots.get('workspace:.');
   const tool=relative=>{
     const parts=relative.split('/');need(parts.length>=3&&parts[0]==='node_modules');
@@ -151,24 +155,24 @@ async function main() {
   const tsdown = tool('node_modules/tsdown/dist/run.mjs');
   const cli = childPath(source, 'apps/cli');
 
-  phase = 'TYPERT';
+  progress('TYPERT');
   const generated = await compile(source, ['--max-old-space-size=4096', '--import', loader,
     childPath(source, 'scripts/generate-typert.ts')], 300000);
   need(/^generate-typert: wrote 56 Typert artifact\(s\) for 56 package\(s\) in [0-9.]+s$/m.test(generated));
 
-  phase = 'PRODUCTS';
+  progress('PRODUCTS');
   inspectSource(source, new Set([...Object.keys(original), ...products]));
   verifySource(source, original);
   for (const product of products) fixedFile(childPath(source, product), 8 * 1024 * 1024);
 
-  phase = 'TSC';
+  progress('TSC');
   await compile(source, ['--max-old-space-size=4096', tsc, '-b', 'apps/cli/tsconfig.json', '--pretty', 'false'], 300000);
   for (const name of ['installed-bin', 'profile-boot']) {
     fixedFile(childPath(cli, 'lib/types/' + name + '.js'), 16 * 1024 * 1024);
     fixedFile(childPath(cli, 'lib/types/' + name + '.d.ts'), 16 * 1024 * 1024);
   }
 
-  phase = 'BUNDLE';
+  progress('BUNDLE');
   await compile(cli, ['--max-old-space-size=4096', tsdown, '--config-loader', 'native', '--config', 'tsdown.config.ts'], 180000);
   const bundles = {};
   for (const name of ['bin.js', 'profile-boot.js']) {

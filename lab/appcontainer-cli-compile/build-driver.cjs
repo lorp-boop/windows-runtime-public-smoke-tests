@@ -55,7 +55,7 @@ function knownFailure(r){
  const line=String(r?.stdout||'').trim();
  const m=line.match(/^PUBLIC_CLI_COMPILE_FAILED_V1:(\{.{1,350}\})$/);
  if(m){try{const x=JSON.parse(m[1]);if(['ADMISSION','SOURCE','TOOLS','TYPERT','PRODUCTS','TSC','BUNDLE'].includes(x.phase)){
-  return {phase:x.phase,exit:Number.isInteger(x.exit)&&x.exit>=0&&x.exit<256?x.exit:null,timeout:x.timeout===true,missingModule:x.missingModule===true,typertAnalysis:x.typertAnalysis===true,tsCodes:Array.isArray(x.tsCodes)?x.tsCodes.filter(y=>/^TS\d{4,5}$/.test(y)).slice(0,12):[]};
+  return {phase:x.phase,exit:Number.isInteger(x.exit)&&x.exit>=0&&x.exit<256?x.exit:null,timeout:x.timeout===true,accessDenied:x.accessDenied===true,nativeCode:typeof x.nativeCode==='string'&&/^[A-Z_]{1,40}$/.test(x.nativeCode)?x.nativeCode:null,missingModule:x.missingModule===true,typertAnalysis:x.typertAnalysis===true,tsCodes:Array.isArray(x.tsCodes)?x.tsCodes.filter(y=>/^TS\d{4,5}$/.test(y)).slice(0,12):[]};
  }}catch{}}
  const p=line.match(/^PUBLIC_CLI_PLACEMENT_FAILED_V1:([A-Z_]{1,32})$/);
  return p?{placement:p[1]}:{exit:Number.isInteger(r?.status)&&r.status>=0&&r.status<256?r.status:null,error:typeof r?.error?.code==='string'&&/^[A-Z_]{1,40}$/.test(r.error.code)?r.error.code:null};
@@ -64,9 +64,10 @@ async function runBuild(cfg){
  let phase='PRECHECK',slot,layout;
  const out={nonce:cfg.nonce,phase,success:false,manifest:false,placement:null,compile:null,postManifest:false,failure:null};
  const output=path.join(cfg.allowed,'compile-result.json');
+ const progress=phase=>fs.writeFileSync(path.join(cfg.allowed,'driver-stage-'+phase+'.json'),JSON.stringify({nonce:cfg.nonce,phase}),{flag:'wx'});
  try{
   need(process.version==='v24.22.3'&&process.platform==='win32'&&process.arch==='x64'&&cfg.nonce&&digest.test(cfg.nonce),'RUNTIME');
-  need(fs.readFileSync(path.join(cfg.allowed,'release'),'utf8')==='synthetic-complete','NO_RELEASE');
+  need(fs.readFileSync(path.join(cfg.allowed,'release'),'utf8')==='synthetic-complete','NO_RELEASE');progress('PRECHECK');
   slot=exactSlot(cfg);checkSealed(cfg);out.manifest=true;
   layout=json(path.join(cfg.controls,'layout.json'),4*1024**2);
   need(layout.final_markdown_lock_sha256===lockSha&&Object.keys(layout.artifact_integrities).length===472&&hashFile(path.join(slot,'candidate-lock.yaml'))===lockSha,'LOCK');
@@ -74,12 +75,12 @@ async function runBuild(cfg){
   need(admitted.manifest===cfg.compileManifest&&admitted.mode==='create'&&admitted.placements===873&&admitted.templates===472&&admitted.edges===3908&&admitted.verifiedLinks===3908&&same(admitted.slot,slot),'PLACEMENT_ADMISSION');
   out.placement={placements:873,templates:472,edges:3908,verifiedLinks:3908};
   const env={...process.env,PUBLIC_CLI_GUEST_PREFLIGHT:'VERIFIED',NODE_DISABLE_COMPILE_CACHE:'1'};
-  phase='COMPILE';
+  phase='COMPILE';progress(phase);
   const b=await runOwned(process.execPath,['--preserve-symlinks','--preserve-symlinks-main',path.join(cfg.controls,'compile-ac.cjs'),path.join(slot,'source'),path.join(cfg.controls,'source-index.json')],{cwd:slot,env,timeout:1200000,maxBuffer:1024*1024});
   try{out.compile=validateCompile(b);}catch(e){out.failure=knownFailure(b);throw e;}
-  phase='POST_MANIFEST';checkSealed(cfg);out.postManifest=true;
+  phase='POST_MANIFEST';progress(phase);checkSealed(cfg);out.postManifest=true;
   for(const [name,sha] of Object.entries(out.compile.bundles)){const at=guard.ordinaryFile(slot,path.join(slot,'source','apps','cli','lib',name));regular(at,64*1024**2);need(hashFile(at)===sha,'BUNDLE_READBACK');}
-  out.success=true;phase='COMPLETE';
+  phase='COMPLETE';progress(phase);out.success=true;
  }catch(e){
   out.error=typeof e.message==='string'&&/^[A-Z_]{1,40}$/.test(e.message)?e.message:'SYSTEM';
   // Host verifies and removes only admitted junctions after the exact Job has gone.

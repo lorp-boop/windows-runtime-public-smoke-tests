@@ -190,6 +190,47 @@ function Read-Json([string]$path){
  $f=Get-Item -LiteralPath $path -Force;if($f.Length -gt 16384 -or $f.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'RESULT_SHAPE'}
  return Get-Content -Raw -LiteralPath $path|ConvertFrom-Json -AsHashtable
 }
+function Read-Heartbeat([string]$at){
+ $item=Get-Item -LiteralPath $at -Force -ErrorAction Stop
+ if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 16384){throw 'HEARTBEAT_TYPE'}
+ $stream=[IO.File]::Open($at,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+ try{
+  if($stream.Length -lt 1 -or $stream.Length -gt 16384){throw 'HEARTBEAT_LENGTH'}
+  $reader=[IO.StreamReader]::new($stream,[Text.UTF8Encoding]::new($false,$true),$false,1024,$true)
+  try{return ($reader.ReadToEnd()|ConvertFrom-Json -AsHashtable)}finally{$reader.Dispose()}
+ }finally{$stream.Dispose()}
+}
+function Next-Heartbeat([string]$status,[int]$after){
+ if($after -lt 0 -or $after -gt 6500){throw 'HEARTBEAT_CURSOR'}
+ $chosen=$null;$chosenSequence=$after
+ for($i=$after+1;$i -le [Math]::Min(6500,$after+64);$i++){
+  $at=Join-Path $status ('compile-heartbeat-{0:D8}.json' -f $i)
+  if(-not(Test-Path -LiteralPath $at)){break}
+  $chosen=$at;$chosenSequence=$i
+ }
+ if(-not $chosen){return $null}
+ $value=Read-Heartbeat $chosen
+ if($value.sequence -isnot [ValueType] -or $value.sequence -ne $chosenSequence){throw 'HEARTBEAT_SEQUENCE'}
+ return $value
+}
+function Fixed-OrdinaryDirectory([string]$root,[string]$at){
+ try{
+  $canonical=[IO.Path]::GetFullPath($root);$target=[IO.Path]::GetFullPath($at)
+  if($canonical -cne $root -or $target -cne $at -or $canonical -cnotmatch '^[A-Za-z]:\\public-acstd-[a-f0-9]{32}$'){return $false}
+  $relative=[IO.Path]::GetRelativePath($canonical,$target)
+  if($relative -eq '.' -or [IO.Path]::IsPathRooted($relative) -or $relative -eq '..' -or $relative.StartsWith('..\')){return $false}
+  $item=Get-Item -LiteralPath $canonical -Force -ErrorAction Stop
+  if(-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){return $false}
+  $current=$canonical
+  foreach($name in $relative.Split('\')){
+   if(-not $name -or $name -in @('.','..') -or $name.Contains(':')){return $false}
+   $current=Join-Path $current $name
+   $item=Get-Item -LiteralPath $current -Force -ErrorAction Stop
+   if($item.FullName -cne $current -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){return $false}
+  }
+  return $current -ceq $at
+ }catch{return $false}
+}
 function Remove-OwnedRoot([string]$path,[string]$leaf){
  if(-not(Test-Path -LiteralPath $path)){return $true}
  $resolved=(Get-Item -LiteralPath $path -Force).FullName
@@ -442,14 +483,14 @@ try{
    Write-Host 'PUBLIC_AC_COMPILE_PRE_ADMISSION_V1:PASS'
    [IO.File]::WriteAllText((Join-Path $allowed 'release'),'synthetic-complete',$utf)
    $stage='compile-monitor'
-   $heart=Join-Path $status 'compile-heartbeat.json';$watch=[Diagnostics.Stopwatch]::StartNew();$lastFirewall=0
+   $watch=[Diagnostics.Stopwatch]::StartNew();$lastFirewall=0;$lastProgress=0
    while(-not $p.HasExited){
     if($watch.Elapsed.TotalSeconds -gt 1520){throw 'COMPILE_HOST_TIMEOUT'}
     if(-not(No-CanaryReceipts)){throw 'COMPILE_NETWORK_RECEIPT'}
     if($watch.Elapsed.TotalSeconds-$lastFirewall -ge 5){if(-not(Verify-Firewall)){throw 'COMPILE_FIREWALL'};$lastFirewall=$watch.Elapsed.TotalSeconds}
-    if(Test-Path -LiteralPath $heart){
-      $hb=$null
-      try{$hb=Read-Json $heart}catch [IO.IOException]{Start-Sleep -Milliseconds 50;continue}
+    if($watch.Elapsed.TotalSeconds-$lastProgress -gt 15){throw 'HEARTBEAT_STALE'}
+    $hb=Next-Heartbeat $status $lastHeartbeat
+    if($hb){
       if($hb.sequence -gt $lastHeartbeat){
         $ids=@($hb.pids)
         if($hb.sequence -le 0 -or $ids.Count -lt 1 -or $ids.Count -gt 64 -or $ready.childPid -notin $ids -or
@@ -459,7 +500,7 @@ try{
           $verified=[PublicAcFixture]::VerifyProcessIdentity([uint32]$ownedPid,$userSid,$sid)
           if(-not $verified){
             Start-Sleep -Milliseconds 300
-            $later=Read-Json $heart
+            $later=Next-Heartbeat $status $hb.sequence;if(-not $later){$later=$hb}
             if($ownedPid -in @($later.pids) -and -not $p.HasExited){
              # The exact observed Job member can exit between its snapshot and token query.
              # Never inspect an unrelated replacement image; a present unverified PID aborts.
@@ -471,7 +512,7 @@ try{
           catch{$hostDynamicTransient++;continue}
           if($image -ine (Join-Path $controls 'node.exe') -and $image -ine (Join-Path $env:SystemRoot 'System32\conhost.exe')){throw 'HOST_DYNAMIC_IMAGE'}
         }
-        $hostDynamicSnapshots++;$lastHeartbeat=$hb.sequence
+        $hostDynamicSnapshots++;$lastHeartbeat=$hb.sequence;$lastProgress=$watch.Elapsed.TotalSeconds
       }
     }
     Start-Sleep -Milliseconds 200
@@ -518,6 +559,18 @@ try{
  try{if($p){if(-not $p.HasExited){if($controls -and (Test-Path -LiteralPath $controls)){try{[IO.File]::WriteAllText((Join-Path $controls 'abort'),'stop-synthetic')}catch{}};$null=$p.WaitForExit(5000);if(-not $p.HasExited){$p.Kill($true);$null=$p.WaitForExit(12000)}};$cleanup.process=$p.HasExited;$p.Dispose()}else{$cleanup.process=$true}}catch{}
  try{if(-not $result -and $status -and (Test-Path -LiteralPath (Join-Path $status 'result.json'))){$result=Read-Json (Join-Path $status 'result.json')}}catch{}
  # Independent diagnostic-only readback. A failure before holder verification is NOT a negative test PASS.
+ # Diagnostic only: a stopped worker cannot make a late receipt a PASS.
+ try{if(-not $buildResult -and $cleanup.process -and $allowed -and (Fixed-OrdinaryDirectory $root $allowed) -and (Test-Path -LiteralPath (Join-Path $allowed 'compile-result.json'))){$buildResult=Read-Json (Join-Path $allowed 'compile-result.json')}}catch{}
+ $phaseEvidence=[ordered]@{driver=@();compiler=@()}
+ if($cleanup.process -and $allowed -and (Fixed-OrdinaryDirectory $root $allowed)){
+  foreach($label in @('PRECHECK','COMPILE','POST_MANIFEST','COMPLETE')){
+   try{$f=Get-Item -LiteralPath (Join-Path $allowed ('driver-stage-'+$label+'.json')) -Force -ErrorAction Stop;if(-not($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $f.Length -le 256){$x=Read-Json $f.FullName;if($x.phase -ceq $label -and $x.nonce -ceq $nonce){$phaseEvidence.driver+= $label}}}catch{}
+  }
+  if($compileSlot -and (Fixed-OrdinaryDirectory $root $compileSlot)){foreach($label in @('SOURCE','TOOLS','TYPERT','PRODUCTS','TSC','BUNDLE')){
+   try{$f=Get-Item -LiteralPath (Join-Path $compileSlot ('compiler-stage-'+$label+'.json')) -Force -ErrorAction Stop;if(-not($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $f.Length -le 256){$x=Read-Json $f.FullName;if($x.phase -ceq $label){$phaseEvidence.compiler+= $label}}}catch{}
+  }}
+ }
+ Write-Host ('PUBLIC_AC_COMPILE_PHASE_EVIDENCE_V1:'+($phaseEvidence|ConvertTo-Json -Compress))
  $diagnostic=[ordered]@{parentPhase='unknown';parentCode='unknown';childPhase='unknown';childCode='unknown';parentCompatStage='unknown';childCompatStage='unknown';postNoCanaryReceipts=$false;postSentinelUnchanged=$false}
  $phaseList=@('config-read','environment','own-write','file-and-module','own-read','own-write-check','readonly','outside','environment-check','redirect-writable','module-cjs','module-esm','module-json','compatibility','network','spawn-child','parent-result','child-result','compile')
  $codeList=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ERR_MODULE_NOT_FOUND','MODULE_NOT_FOUND','ERR_UNSUPPORTED_ESM_URL_SCHEME','other')
@@ -568,7 +621,7 @@ try{
     $safeFailure=[ordered]@{}
     if($f.phase -cin @('ADMISSION','SOURCE','TOOLS','TYPERT','PRODUCTS','TSC','BUNDLE')){$safeFailure.phase=$f.phase}
     if($f.exit -is [ValueType] -and $f.exit -ge 0 -and $f.exit -lt 256){$safeFailure.exit=$f.exit}
-    if($f.timeout -is [bool]){$safeFailure.timeout=$f.timeout};if($f.missingModule -is [bool]){$safeFailure.missingModule=$f.missingModule};if($f.typertAnalysis -is [bool]){$safeFailure.typertAnalysis=$f.typertAnalysis}
+    if($f.timeout -is [bool]){$safeFailure.timeout=$f.timeout};if($f.accessDenied -is [bool]){$safeFailure.accessDenied=$f.accessDenied};if($f.nativeCode -cmatch '^[A-Z_]{1,40}$'){$safeFailure.nativeCode=$f.nativeCode};if($f.missingModule -is [bool]){$safeFailure.missingModule=$f.missingModule};if($f.typertAnalysis -is [bool]){$safeFailure.typertAnalysis=$f.typertAnalysis}
     if($f.error -cmatch '^[A-Z_]{1,40}$'){$safeFailure.error=$f.error}
     $safeFailure.tsCodes=@($f.tsCodes|Where-Object {$_ -cmatch '^TS\d{4,5}$'}|Select-Object -First 12)
     $safeBuild.failure=$safeFailure
@@ -577,6 +630,16 @@ try{
  }
  Write-Host ('PUBLIC_AC_COMPILE_BUILD_V1:'+($safeBuild|ConvertTo-Json -Compress -Depth 4))
  $checks.cleanup=@($cleanup.Values|Where-Object {$_ -ne $true}).Count -eq 0
+ $monitor=[ordered]@{hostSnapshots=$hostDynamicSnapshots;hostTransient=$hostDynamicTransient;workerSnapshots=$null;workerTransient=$null;maxJobCount=$null;step='unknown';errorLine=$null;errorCategory=$null;errorTypes=@();errorHResults=@()}
+ if($result){
+  foreach($name in @('dynamicSnapshots','dynamicTransient','maxJobCount')){if($result[$name] -is [ValueType]){switch($name){'dynamicSnapshots'{$monitor.workerSnapshots=$result[$name]};'dynamicTransient'{$monitor.workerTransient=$result[$name]};'maxJobCount'{$monitor.maxJobCount=$result[$name]}}}}
+  if($result.monitorStep -cin @('start','abort-check','job-snapshot','token-readback','heartbeat-path','heartbeat-write','heartbeat-replace','heartbeat-publish','wait-sample','root-exit','job-empty','complete')){$monitor.step=$result.monitorStep}
+  if($result.errorLine -is [ValueType]){$monitor.errorLine=$result.errorLine}
+  if($result.errorCategory -cmatch '^[A-Za-z]{1,48}$'){$monitor.errorCategory=$result.errorCategory}
+  $monitor.errorTypes=@($result.errorTypes|Where-Object {$_ -cmatch '^[A-Za-z][A-Za-z0-9]{0,80}$'}|Select-Object -First 5)
+  $monitor.errorHResults=@($result.errorHResults|Where-Object {$_ -is [ValueType]}|Select-Object -First 5)
+ }
+ Write-Host ('PUBLIC_AC_DYNAMIC_MONITOR_V1:'+($monitor|ConvertTo-Json -Compress -Depth 4))
  $safe=[ordered]@{stage='unknown';success=$false;exitCode=$null;profileMapping=$false;caller=$false;token=$false;jobExact=$false;privateDesktop=$false;cleanupProfile=$false;cleanupStation=$false;cleanupJob=$false}
  if($result){
   if($result.stage -cin @('initial','native','profile','node-digest','environment','native-launch','inspect','suspended','resumed','holder-ready','compile-monitor','observed')){$safe.stage=$result.stage}

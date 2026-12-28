@@ -85,14 +85,14 @@ try{
    Start-Sleep -Milliseconds 100
  }
  if(-not($out.holderJobExact -and $out.holderTokens)){throw 'HOLDER_TOKEN'}
- $out.stage='compile-monitor';$out.dynamicSnapshots=0;$out.dynamicTransient=0;$out.maxJobCount=0;$out.dynamicTokenOk=$false
+ $out.monitorStep='start';$out.stage='compile-monitor';$out.dynamicSnapshots=0;$out.dynamicTransient=0;$out.maxJobCount=0;$out.dynamicTokenOk=$false
  $watch=[Diagnostics.Stopwatch]::StartNew()
  while(-not $native.Wait(0)){
-   if((Test-Path -LiteralPath (Join-Path $controls 'abort')) -or $watch.Elapsed.TotalSeconds -gt 1500){throw 'COMPILE_MONITOR_TIMEOUT'}
-   $ids=@($native.JobIds());if($ids.Count -lt 1 -or $ids.Count -gt 64 -or $native.Pid -notin $ids){throw 'DYNAMIC_JOB_SCOPE'}
+   $out.monitorStep='abort-check';if((Test-Path -LiteralPath (Join-Path $controls 'abort')) -or $watch.Elapsed.TotalSeconds -gt 1500){throw 'COMPILE_MONITOR_TIMEOUT'}
+   $out.monitorStep='job-snapshot';$ids=@($native.JobIds());if($ids.Count -gt 64){throw 'DYNAMIC_JOB_SCOPE'};if($ids.Count -lt 1 -or $native.Pid -notin $ids){if($native.Wait(0)){break};throw 'DYNAMIC_JOB_SCOPE'}
    $out.maxJobCount=[Math]::Max($out.maxJobCount,$ids.Count)
    $live=[Collections.Generic.List[uint32]]::new()
-   foreach($pidOwned in $ids){
+   $out.monitorStep='token-readback';foreach($pidOwned in $ids){
     $ok=$false
     try{$ok=$native.TokenConforms([uint32]$pidOwned)}catch{}
     if(-not $ok){
@@ -103,29 +103,35 @@ try{
    }
    if($native.Pid -notin $live){if($native.Wait(0)){break};throw 'DYNAMIC_ROOT_TOKEN'}
    $out.dynamicSnapshots++
-   $heart=Join-Path $status 'compile-heartbeat.json';$tmp=$heart+'.tmp'
-   if(Test-Path -LiteralPath $tmp){throw 'HEARTBEAT_COLLISION'}
-   [IO.File]::WriteAllText($tmp,([ordered]@{sequence=$out.dynamicSnapshots;pids=@($live.ToArray());jobCount=$ids.Count;transient=$out.dynamicTransient}|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
-   $moved=$false
-   for($retry=0;$retry -lt 10;$retry++){try{[IO.File]::Move($tmp,$heart,$true);$moved=$true;break}catch [IO.IOException]{Start-Sleep -Milliseconds 25}}
-   if(-not $moved){throw 'HEARTBEAT_WRITE'}
-   Start-Sleep -Milliseconds 250
+   $out.monitorStep='heartbeat-path';if($out.dynamicSnapshots -gt 6500){throw 'HEARTBEAT_LIMIT'}
+   $heart=Join-Path $status ('compile-heartbeat-{0:D8}.json' -f [int]$out.dynamicSnapshots);$tmp=$heart+'.tmp'
+   if((Test-Path -LiteralPath $tmp) -or (Test-Path -LiteralPath $heart)){throw 'HEARTBEAT_COLLISION'}
+   $out.monitorStep='heartbeat-write'
+   $payload=([ordered]@{sequence=$out.dynamicSnapshots;pids=@($live.ToArray());jobCount=$ids.Count;transient=$out.dynamicTransient}|ConvertTo-Json -Compress)
+   $data=[Text.UTF8Encoding]::new($false).GetBytes($payload)
+   if($data.Length -gt 16384){throw 'HEARTBEAT_LENGTH'}
+   $stream=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+   try{$stream.Write($data,0,$data.Length)}finally{$stream.Dispose()}
+   $out.monitorStep='heartbeat-publish'
+   [IO.File]::Move($tmp,$heart)
+   $out.monitorStep='wait-sample';Start-Sleep -Milliseconds 250
  }
- $out.exited=$native.Wait(0)
+ $out.monitorStep='root-exit';$out.exited=$native.Wait(0)
  $out.dynamicTokenOk=$out.exited -and $out.dynamicSnapshots -gt 0
  if($out.exited){$out.exitCode=$native.ExitCode()}
- $out.jobEmpty=$false
+ $out.monitorStep='job-empty';$out.jobEmpty=$false
  for($i=0;$i -lt 50;$i++){if(@($native.JobIds()).Count -eq 0){$out.jobEmpty=$true;break};Start-Sleep -Milliseconds 100}
  $out.success=$out.exited -and $out.exitCode -eq 0 -and $out.jobEmpty -and $out.holderJobExact -and $out.holderTokens -and $out.dynamicTokenOk
- $out.stage='observed'
+ $out.monitorStep='complete';$out.stage='observed'
 } catch {
  # Fixed stage and known numeric error only; never emit paths, credentials, or raw exception messages.
- $out.errorTag='UNCLASSIFIED';$out.errorCode=$null
+ $out.errorTag='UNCLASSIFIED';$out.errorCode=$null;$out.errorLine=$_.InvocationInfo.ScriptLineNumber;$out.errorCategory=[string]$_.CategoryInfo.Category;$out.errorTypes=@();$out.errorHResults=@()
  $known=@('NODE_EXE_DIGEST','CONFIG_SHAPE','HOLDER_EXIT','HOLDER_TIMEOUT','HOLDER_IDENTITY','HOLDER_TOKEN','HOST_RELEASE_TIMEOUT','COMPILE_MONITOR_TIMEOUT','DYNAMIC_JOB_SCOPE','DYNAMIC_TOKEN','DYNAMIC_ROOT_TOKEN','HEARTBEAT_COLLISION','RESULT_SHAPE','ENV_SHAPE','PATH','SYSTEM_PROBE','JOB_CREATE','JOB_LIMIT','JOB_LIMIT_READ','JOB_LIMIT_MATCH','FIXTURE_HANDLE_FLAGS','ATTR_SIZE','ATTR_INIT','ATTR_CAPS','ATTR_HANDLE_LIST','DESKTOP_SID','DESKTOP_DESCRIPTOR','STATION_CREATE','HOST_STATION_CREATE','WORKER_STATION_OPEN','WORKER_DESKTOP_OPEN','STATION_NAME','DESKTOP_SID_COLLISION','STATION_FLAGS','STATION_VISIBLE','STATION_PREVIOUS','STATION_SELECT','DESKTOP_CREATE','STATION_RESTORE','DESKTOP_ACL','STANDARD_CALLER_TOKEN','STANDARD_CALLER_NONCONFORMING','CREATE_SUSPENDED_STANDARD','JOB_ASSIGN','TOKEN_SIZE','TOKEN_QUERY','JOB_MEMBERSHIP','TOKEN_OPEN','WORKER_PRE_ADMISSION','HOST_ADMISSION_TIMEOUT','HOST_ADMISSION_TOKEN')
  $ex=$_.Exception
  for($i=0;$i -lt 5 -and $ex;$i++){
+   $out.errorTypes+= $ex.GetType().Name;$out.errorHResults+= [int]$ex.HResult
    foreach($tag in $known){
-    if($ex.Message -match ([regex]::Escape($tag)+'(?::([0-9]+))?')){
+    if($ex.Message -match ('^'+[regex]::Escape($tag)+'(?::([0-9]+))?$')){
      $out.errorTag=$tag;if($Matches[1]){$out.errorCode=[int]$Matches[1]};break
     }
    }
