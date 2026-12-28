@@ -103,12 +103,17 @@ try{
    }
    if($native.Pid -notin $live){if($native.Wait(0)){break};throw 'DYNAMIC_ROOT_TOKEN'}
    $out.dynamicSnapshots++
-   $out.monitorStep='heartbeat-path';$heart=Join-Path $status 'compile-heartbeat.json';$tmp=$heart+'.tmp'
-   if(Test-Path -LiteralPath $tmp){throw 'HEARTBEAT_COLLISION'}
-   $out.monitorStep='heartbeat-write';[IO.File]::WriteAllText($tmp,([ordered]@{sequence=$out.dynamicSnapshots;pids=@($live.ToArray());jobCount=$ids.Count;transient=$out.dynamicTransient}|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
-   $out.monitorStep='heartbeat-replace';$moved=$false
-   for($retry=0;$retry -lt 10;$retry++){try{[IO.File]::Move($tmp,$heart,$true);$moved=$true;break}catch [IO.IOException]{Start-Sleep -Milliseconds 25}}
-   if(-not $moved){throw 'HEARTBEAT_WRITE'}
+   $out.monitorStep='heartbeat-path';if($out.dynamicSnapshots -gt 6500){throw 'HEARTBEAT_LIMIT'}
+   $heart=Join-Path $status ('compile-heartbeat-{0:D8}.json' -f [int]$out.dynamicSnapshots);$tmp=$heart+'.tmp'
+   if((Test-Path -LiteralPath $tmp) -or (Test-Path -LiteralPath $heart)){throw 'HEARTBEAT_COLLISION'}
+   $out.monitorStep='heartbeat-write'
+   $payload=([ordered]@{sequence=$out.dynamicSnapshots;pids=@($live.ToArray());jobCount=$ids.Count;transient=$out.dynamicTransient}|ConvertTo-Json -Compress)
+   $data=[Text.UTF8Encoding]::new($false).GetBytes($payload)
+   if($data.Length -gt 16384){throw 'HEARTBEAT_LENGTH'}
+   $stream=[IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+   try{$stream.Write($data,0,$data.Length)}finally{$stream.Dispose()}
+   $out.monitorStep='heartbeat-publish'
+   [IO.File]::Move($tmp,$heart)
    $out.monitorStep='wait-sample';Start-Sleep -Milliseconds 250
  }
  $out.monitorStep='root-exit';$out.exited=$native.Wait(0)

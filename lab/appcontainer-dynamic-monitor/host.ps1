@@ -199,6 +199,19 @@ function Read-Heartbeat([string]$at){
   try{return ($reader.ReadToEnd()|ConvertFrom-Json -AsHashtable)}finally{$reader.Dispose()}
  }finally{$stream.Dispose()}
 }
+function Next-Heartbeat([string]$status,[int]$after){
+ if($after -lt 0 -or $after -gt 6500){throw 'HEARTBEAT_CURSOR'}
+ $chosen=$null;$chosenSequence=$after
+ for($i=$after+1;$i -le [Math]::Min(6500,$after+64);$i++){
+  $at=Join-Path $status ('compile-heartbeat-{0:D8}.json' -f $i)
+  if(-not(Test-Path -LiteralPath $at)){break}
+  $chosen=$at;$chosenSequence=$i
+ }
+ if(-not $chosen){return $null}
+ $value=Read-Heartbeat $chosen
+ if($value.sequence -isnot [ValueType] -or $value.sequence -ne $chosenSequence){throw 'HEARTBEAT_SEQUENCE'}
+ return $value
+}
 function Remove-OwnedRoot([string]$path,[string]$leaf){
  if(-not(Test-Path -LiteralPath $path)){return $true}
  $resolved=(Get-Item -LiteralPath $path -Force).FullName
@@ -455,14 +468,14 @@ try{
    [IO.File]::WriteAllText((Join-Path $allowed 'release'),'synthetic-complete',$utf)
    Write-Host 'PUBLIC_AC_DYNAMIC_STRESS_PRE_ADMISSION:PASS'
    $stage='compile-monitor'
-   $heart=Join-Path $status 'compile-heartbeat.json';$watch=[Diagnostics.Stopwatch]::StartNew();$lastFirewall=0
+   $watch=[Diagnostics.Stopwatch]::StartNew();$lastFirewall=0;$lastProgress=0
    while(-not $p.HasExited){
     if($watch.Elapsed.TotalSeconds -gt 180){throw 'COMPILE_HOST_TIMEOUT'}
     if(-not(No-CanaryReceipts)){throw 'COMPILE_NETWORK_RECEIPT'}
     if($watch.Elapsed.TotalSeconds-$lastFirewall -ge 5){if(-not(Verify-Firewall)){throw 'COMPILE_FIREWALL'};$lastFirewall=$watch.Elapsed.TotalSeconds}
-    if(Test-Path -LiteralPath $heart){
-      $hb=$null
-      try{$hb=Read-Heartbeat $heart}catch [IO.IOException]{Start-Sleep -Milliseconds 50;continue}
+    if($watch.Elapsed.TotalSeconds-$lastProgress -gt 15){throw 'HEARTBEAT_STALE'}
+    $hb=Next-Heartbeat $status $lastHeartbeat
+    if($hb){
       if($hb.sequence -gt $lastHeartbeat){
         $ids=@($hb.pids)
         if($hb.sequence -le 0 -or $ids.Count -lt 1 -or $ids.Count -gt 64 -or $ready.childPid -notin $ids -or
@@ -472,7 +485,7 @@ try{
           $verified=[PublicAcFixture]::VerifyProcessIdentity([uint32]$ownedPid,$userSid,$sid)
           if(-not $verified){
             Start-Sleep -Milliseconds 300
-            $later=Read-Heartbeat $heart
+            $later=Next-Heartbeat $status $hb.sequence;if(-not $later){$later=$hb}
             if($ownedPid -in @($later.pids) -and -not $p.HasExited){
              # The exact observed Job member can exit between its snapshot and token query.
              # Never inspect an unrelated replacement image; a present unverified PID aborts.
@@ -484,7 +497,7 @@ try{
           catch{$hostDynamicTransient++;continue}
           if($image -ine (Join-Path $controls 'node.exe') -and $image -ine (Join-Path $env:SystemRoot 'System32\conhost.exe')){throw 'HOST_DYNAMIC_IMAGE'}
         }
-        $hostDynamicSnapshots++;$lastHeartbeat=$hb.sequence
+        $hostDynamicSnapshots++;$lastHeartbeat=$hb.sequence;$lastProgress=$watch.Elapsed.TotalSeconds
       }
     }
     Start-Sleep -Milliseconds 200
@@ -551,7 +564,7 @@ try{
  $monitor=[ordered]@{hostSnapshots=$hostDynamicSnapshots;hostTransient=$hostDynamicTransient;workerSnapshots=$null;workerTransient=$null;maxJobCount=$null;step='unknown';errorLine=$null;errorCategory=$null;errorTypes=@();errorHResults=@()}
  if($result){
   foreach($name in @('dynamicSnapshots','dynamicTransient','maxJobCount')){if($result[$name] -is [ValueType]){switch($name){'dynamicSnapshots'{$monitor.workerSnapshots=$result[$name]};'dynamicTransient'{$monitor.workerTransient=$result[$name]};'maxJobCount'{$monitor.maxJobCount=$result[$name]}}}}
-  if($result.monitorStep -cin @('start','abort-check','job-snapshot','token-readback','heartbeat-path','heartbeat-write','heartbeat-replace','wait-sample','root-exit','job-empty','complete')){$monitor.step=$result.monitorStep}
+  if($result.monitorStep -cin @('start','abort-check','job-snapshot','token-readback','heartbeat-path','heartbeat-write','heartbeat-replace','heartbeat-publish','wait-sample','root-exit','job-empty','complete')){$monitor.step=$result.monitorStep}
   if($result.errorLine -is [ValueType]){$monitor.errorLine=$result.errorLine}
   if($result.errorCategory -cmatch '^[A-Za-z]{1,48}$'){$monitor.errorCategory=$result.errorCategory}
   $monitor.errorTypes=@($result.errorTypes|Where-Object {$_ -cmatch '^[A-Za-z][A-Za-z0-9]{0,80}$'}|Select-Object -First 5)
