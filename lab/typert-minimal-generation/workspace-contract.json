@@ -1,0 +1,30 @@
+{
+  "schema": "public-typert-minimal-workspace-v1",
+  "phases": [
+    "IMPORT",
+    "LOCATE",
+    "DISCOVER",
+    "ANALYZE",
+    "GENERATE",
+    "WRITE"
+  ],
+  "expected": {
+    "name": "@fixture/typert-diagnostic",
+    "root": "packages/diagnostic",
+    "face": "host",
+    "schemaExport": "DiagnosticPayload",
+    "stringField": "value",
+    "outputs": [
+      "typert.host.d.ts",
+      "typert.host.js"
+    ],
+    "maxOutputBytes": 16384
+  },
+  "files": {
+    "package.json": "{\n  \"name\": \"typert-diagnostic-workspace\",\n  \"private\": true,\n  \"type\": \"module\"\n}\n",
+    "tsconfig.host.json": "{\n  \"files\": [],\n  \"references\": [\n    {\n      \"path\": \"./packages/diagnostic/tsconfig.json\"\n    }\n  ]\n}\n",
+    "packages/diagnostic/package.json": "{\n  \"name\": \"@fixture/typert-diagnostic\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"exports\": {\n    \".\": {\n      \"types\": \"./lib/types/index.d.ts\",\n      \"default\": \"./lib/index.js\"\n    },\n    \"./typert\": {\n      \"types\": \"./lib/typert.host.d.ts\",\n      \"default\": \"./lib/typert.host.js\"\n    }\n  },\n  \"files\": [\n    \"lib/typert.host.js\",\n    \"lib/typert.host.d.ts\"\n  ]\n}\n",
+    "packages/diagnostic/tsconfig.json": "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"NodeNext\",\n    \"moduleResolution\": \"NodeNext\",\n    \"composite\": true,\n    \"declaration\": true,\n    \"strict\": true,\n    \"rootDir\": \"src\",\n    \"outDir\": \"lib/types\",\n    \"types\": []\n  },\n  \"include\": [\n    \"src/index.ts\"\n  ]\n}\n",
+    "packages/diagnostic/src/index.ts": "/** @typert schema */\nexport interface DiagnosticPayload {\n  value: string\n}\n"
+  }
+}
