@@ -1,0 +1,89 @@
+name: Public Hyper-V passive network diagnostic
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/windows-public-netdiag.yml'
+permissions: {}
+jobs:
+  diagnose:
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Diagnose isolated network metadata once'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Check out the exact public smoke commit anonymously
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or
+              $env:GITHUB_REPOSITORY -cne 'lorp-boop/windows-runtime-public-smoke-tests' -or
+              $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'Unexpected public checkout context' }
+          $checkout = Join-Path $env:RUNNER_TEMP 'cli-public-checkout'
+          $download = Join-Path $env:RUNNER_TEMP 'cli-public-lock-download'
+          if ((Test-Path -LiteralPath $checkout) -or (Test-Path -LiteralPath $download)) {
+            throw 'Temporary checkout or download path already exists'
+          }
+          $null = New-Item -ItemType Directory -Path $checkout
+          $git = (Get-Command git.exe -ErrorAction Stop).Source
+          foreach ($name in @(Get-ChildItem Env: | ForEach-Object Name)) {
+            if ($name -match '^(GIT_|GH_|GITHUB_TOKEN$|ACTIONS_RUNTIME_|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|NO_PROXY$)') {
+              Remove-Item -LiteralPath ('Env:'+$name) -ErrorAction Stop
+            }
+          }
+          $env:GIT_CONFIG_NOSYSTEM = '1'
+          $env:GIT_CONFIG_GLOBAL = 'NUL'
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'Never'
+          $settings = @('-c','credential.helper=','-c','core.hooksPath=NUL','-c','core.autocrlf=false',
+              '-c','http.followRedirects=false','-c','http.sslVerify=true','-C',$checkout)
+          function Git-Checked([string[]]$Arguments) {
+            $output = & $git @settings @Arguments
+            if ($LASTEXITCODE -ne 0) { throw 'Anonymous public checkout failed' }
+            return $output
+          }
+          Git-Checked @('init','--quiet','--template=') | Out-Null
+          $public = 'https://github.com/lorp-boop/windows-runtime-public-smoke-tests.git'
+          Git-Checked @('fetch','--quiet','--no-tags','--no-recurse-submodules','--depth=1',$public,$env:GITHUB_SHA) | Out-Null
+          if ((Git-Checked @('rev-parse','FETCH_HEAD')) -cne $env:GITHUB_SHA) { throw 'Public fetched commit mismatch' }
+          Git-Checked @('checkout','--quiet','--detach','FETCH_HEAD') | Out-Null
+          if ((Git-Checked @('rev-parse','HEAD')) -cne $env:GITHUB_SHA -or
+              (Git-Checked @('status','--porcelain','--untracked-files=no'))) { throw 'Public checkout mismatch' }
+      - name: Observe only synthetic network topology
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'cli-public-checkout/lab/netdiag/host.ps1')
+      - name: Verify independent exact removal
+        if: always()
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference='Stop'
+          $receipt=Join-Path $env:RUNNER_TEMP 'public-netdiag-id.txt'
+          $config=Join-Path $env:RUNNER_TEMP ('netdiag-cleanup-'+[Guid]::NewGuid().ToString('N'))
+          $null=New-Item -ItemType Directory -Path $config
+          $docker=(Get-Command docker.exe -ErrorAction Stop).Source
+          $settings=@('--config',$config,'--host','npipe:////./pipe/docker_engine')
+          $ownership=$env:GITHUB_RUN_ID+'-'+$env:GITHUB_RUN_ATTEMPT
+          if($ownership -cnotmatch '^[0-9]+-[0-9]+$'){throw 'Invalid ownership'}
+          $ids=@(& $docker @settings container ls -a --no-trunc --filter ('label=org.deepseek-public-lab.run='+$ownership) --format '{{.ID}}')
+          if($LASTEXITCODE -ne 0 -or $ids.Count -gt 1){throw 'Ambiguous cleanup'}
+          if($ids.Count -eq 1){
+            $id=$ids[0]
+            if($id -cnotmatch '^[a-f0-9]{64}$'){throw 'Invalid ID'}
+            if(Test-Path -LiteralPath $receipt){
+              $f=Get-Item -LiteralPath $receipt -Force
+              if($f.Length -ne 64 -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-Content -Raw -LiteralPath $receipt).Trim() -cne $id){throw 'Receipt mismatch'}
+            }
+            $raw=& $docker @settings container inspect $id
+            if($LASTEXITCODE -ne 0){throw 'Cannot verify ownership'}
+            $x=($raw|ConvertFrom-Json)[0]
+            if($x.Id -cne $id -or $x.Name -cnotmatch '^/public-netdiag-[a-f0-9]{32}$' -or $x.Config.Labels.'org.deepseek-public-lab.run' -cne $ownership){throw 'Ownership mismatch'}
+            & $docker @settings container rm -f $id|Out-Null
+            if($LASTEXITCODE -ne 0){throw 'Removal failed'}
+          }
+          $remaining=@(& $docker @settings container ls -a --no-trunc --filter ('label=org.deepseek-public-lab.run='+$ownership) --format '{{.ID}}')
+          if($LASTEXITCODE -ne 0 -or $remaining.Count -ne 0){throw 'Owned diagnostic container remains or unknown'}
+          Write-Host 'PUBLIC_SYNTHETIC_DIAG_INDEPENDENT_CLEANUP_V1:PASS'
