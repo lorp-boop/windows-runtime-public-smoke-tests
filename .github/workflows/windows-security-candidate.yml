@@ -114,6 +114,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) { throw 'Tracked checkout drift' }
           Write-Host "PASS: $validated/13 public links materialized and tracked files clean. No code upstream executed."
       - name: Verify toolchain and resolve security candidate without installing
+        id: resolve_candidate
         timeout-minutes: 25
         env:
           npm_config_ignore_scripts: 'true'
@@ -239,6 +240,26 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or @($diff | Where-Object { $_ -notin @('pnpm-workspace.yaml','pnpm-lock.yaml') }).Count -ne 0) { throw 'Unexpected candidate source changes' }
             if (Test-Path -LiteralPath (Join-Path $repo 'node_modules')) { throw 'Unexpected installation during lock-only resolution' }
             Write-Host ("Candidate lock digest: " + (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash)
+            # Preserve the exact previously audited public candidate before the one approved remediation.
+            if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'ca23b3dd0d7e443bff56edf9c792c992b3c595ae4931154500ae05c54ab65d09') { throw 'Base candidate digest drift; stop' }
+            $smithy = Invoke-RestMethod -Uri 'https://registry.npmjs.org/@smithy%2fcore/3.38.1' -MaximumRedirection 0 -TimeoutSec 30
+            if ($smithy.name -ne '@smithy/core' -or $smithy.version -ne '3.38.1' -or $smithy.license -ne 'Apache-2.0' -or $smithy.deprecated -or $smithy.dist.integrity -ne 'sha512-U/mB2XiwTLaf+NSgLSWwJfptsMT/H8aBi0aTAA/E5e2/TagFeGCqAyhKGG0w0A9IWTkm4qYEmLoD/HB6aYfnRA==' -or $smithy.dist.tarball -ne 'https://registry.npmjs.org/@smithy/core/-/core-3.38.1.tgz') { throw 'Smithy metadata gate failed' }
+            if ($changed.Contains('@smithy/core@3.35.0')) { throw 'Smithy override already present' }
+            $smithyWorkspace = $marker.Replace($changed,("overrides:" + "`n" + "  '@smithy/core@3.35.0': '3.38.1'"),1)
+            if ($smithyWorkspace -eq $changed) { throw 'No Smithy delta applied' }
+            [IO.File]::WriteAllText($workspace,$smithyWorkspace,[Text.UTF8Encoding]::new($false))
+            if ((Get-Content -LiteralPath $workspace -Raw -Encoding utf8) -ne $smithyWorkspace) { throw 'Smithy delta write verification failed' }
+            & $node $pnpm --ignore-pnpmfile install --lockfile-only --no-frozen-lockfile --ignore-scripts --ignore-pnpmfile --reporter=append-only
+            if ($LASTEXITCODE -ne 0) { throw 'Smithy lock-only resolution failed' }
+            $resolved = Get-Content -LiteralPath $lock -Raw -Encoding utf8
+            $packagesHeader = [regex]::Match($resolved, '(?m)^packages:\s*$')
+            if (-not $packagesHeader.Success -or -not $resolved.Substring($packagesHeader.Index).Contains('@smithy/core@3.38.1') -or $resolved.Substring($packagesHeader.Index).Contains('@smithy/core@3.35.0')) { throw 'Expected Smithy version transition not observed' }
+            $postDelta = @(git -C $repo diff --name-only)
+            if ($LASTEXITCODE -ne 0 -or $postDelta.Count -ne 2 -or @($postDelta | Where-Object { $_ -notin @('pnpm-workspace.yaml','pnpm-lock.yaml') }).Count -ne 0) { throw 'Unexpected candidate source changes' }
+            if (Test-Path -LiteralPath (Join-Path $repo 'node_modules')) { throw 'Unexpected installation during lock-only resolution' }
+            $newDigest = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "Smithy candidate lock digest: $newDigest"
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "candidate_sha=$newDigest" -Encoding utf8
             $allAfter = (& $node $pnpm --ignore-pnpmfile audit --json) -join "`n" | ConvertFrom-Json -ErrorAction Stop
             $prodAfter = (& $node $pnpm --ignore-pnpmfile audit --prod --json) -join "`n" | ConvertFrom-Json -ErrorAction Stop
             if ($null -eq $allAfter.metadata.vulnerabilities -or $null -eq $prodAfter.metadata.vulnerabilities) { throw 'Candidate advisory evidence unavailable' }
@@ -283,7 +304,9 @@ jobs:
 
       - name: Validate single public candidate lock for temporary export
         id: public_lock_export
-        if: ${{ always() && !cancelled() && github.event_name == 'push' && github.run_attempt == 1 && github.event.head_commit.message == 'Export verified public dependency lock once' }}
+        if: ${{ always() && !cancelled() && github.event_name == 'push' && github.run_attempt == 1 && github.event.head_commit.message == 'Export Smithy corrected public lock once' && steps.resolve_candidate.outputs.candidate_sha != '' }}
+        env:
+          CANDIDATE_SHA: ${{ steps.resolve_candidate.outputs.candidate_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Unexpected runner' }
@@ -292,17 +315,18 @@ jobs:
           if (-not (Test-Path -LiteralPath $lock -PathType Leaf)) { throw 'Candidate missing' }
           $file = Get-Item -LiteralPath $lock -Force
           if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 16777216) { throw 'Unexpected candidate file' }
-          if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'ca23b3dd0d7e443bff56edf9c792c992b3c595ae4931154500ae05c54ab65d09') { throw 'Candidate digest differs; no export' }
+          $candidate = $env:CANDIDATE_SHA
+          if ($candidate -notmatch '^[a-f0-9]{64}$' -or (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne $candidate) { throw 'Candidate digest differs; no export' }
           if (Test-Path -LiteralPath (Join-Path $repo 'node_modules')) { throw 'Unexpected installation' }
           $delta = @(git -C $repo diff --name-only)
           if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 2 -or @($delta | Where-Object { $_ -notin @('pnpm-workspace.yaml','pnpm-lock.yaml') }).Count -ne 0) { throw 'Unexpected source delta' }
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'ready=true' -Encoding utf8
-          Write-Host 'PASS: exact public lock candidate; authorized temporary export only.'
+          Write-Host 'PASS: Smithy-corrected public lock candidate; temporary export only.'
       - name: Upload single verified public lock for one day
         if: ${{ always() && !cancelled() && steps.public_lock_export.outputs.ready == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: public-candidate-lock
+          name: public-candidate-lock-smithy
           path: ${{ runner.temp }}/public-upstream/pnpm-lock.yaml
           retention-days: 1
           if-no-files-found: error
