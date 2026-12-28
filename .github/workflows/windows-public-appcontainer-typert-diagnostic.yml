@@ -1,0 +1,106 @@
+name: Public isolated AppContainer Typert diagnostic
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/windows-public-appcontainer-typert-diagnostic.yml'
+permissions: {}
+concurrency:
+  group: public-windows-appcontainer-admission
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo public AppContainer Typert diagnostic once'
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - name: Check out the exact public smoke commit anonymously
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or
+              $env:GITHUB_REPOSITORY -cne 'lorp-boop/windows-runtime-public-smoke-tests' -or
+              $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'Unexpected public checkout context' }
+          $checkout = Join-Path $env:RUNNER_TEMP 'typert-public-checkout'
+          if (Test-Path -LiteralPath $checkout) {
+            throw 'Temporary checkout or download path already exists'
+          }
+          $null = New-Item -ItemType Directory -Path $checkout
+          $git = (Get-Command git.exe -ErrorAction Stop).Source
+          foreach ($name in @(Get-ChildItem Env: | ForEach-Object Name)) {
+            if ($name -match '^(GIT_|GH_|GITHUB_TOKEN$|ACTIONS_RUNTIME_|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|NO_PROXY$)') {
+              Remove-Item -LiteralPath ('Env:'+$name) -ErrorAction Stop
+            }
+          }
+          $env:GIT_CONFIG_NOSYSTEM = '1'
+          $env:GIT_CONFIG_GLOBAL = 'NUL'
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'Never'
+          $settings = @('-c','credential.helper=','-c','core.hooksPath=NUL','-c','core.autocrlf=false',
+              '-c','http.followRedirects=false','-c','http.sslVerify=true','-C',$checkout)
+          function Git-Checked([string[]]$Arguments) {
+            $output = & $git @settings @Arguments
+            if ($LASTEXITCODE -ne 0) { throw 'Anonymous public checkout failed' }
+            return $output
+          }
+          Git-Checked @('init','--quiet','--template=') | Out-Null
+          $public = 'https://github.com/lorp-boop/windows-runtime-public-smoke-tests.git'
+          Git-Checked @('fetch','--quiet','--no-tags','--no-recurse-submodules','--depth=1',$public,$env:GITHUB_SHA) | Out-Null
+          if ((Git-Checked @('rev-parse','FETCH_HEAD')) -cne $env:GITHUB_SHA) { throw 'Public fetched commit mismatch' }
+          Git-Checked @('checkout','--quiet','--detach','FETCH_HEAD') | Out-Null
+          if ((Git-Checked @('rev-parse','HEAD')) -cne $env:GITHUB_SHA -or
+              (Git-Checked @('status','--porcelain','--untracked-files=no'))) { throw 'Public checkout mismatch' }
+      - name: Assemble and check the pinned public controller
+        id: assemble-typert
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $checkout = Join-Path $env:RUNNER_TEMP 'typert-public-checkout'
+          $adapter = Join-Path $checkout 'lab/typert-diagnostic'
+          $reference = Join-Path $checkout 'lab/appcontainer-cli-compile'
+          $controller = Join-Path $env:RUNNER_TEMP 'typert-public-controller-v1'
+          python -I -B -S (Join-Path $adapter 'assemble-controller.py') $reference $adapter $controller
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned public controller assembly failed' }
+          foreach ($name in @('host.ps1','worker.ps1','prepare.ps1','verify-cleanup.ps1')) {
+            $tokens=$null; $errors=$null
+            $null=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $controller $name),[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { throw ('DIAGNOSTIC_AST:' + $name + ':' + $errors.Count) }
+          }
+          Add-Type -Path (Join-Path $controller 'native.cs')
+          python -I -B -S -c 'import ast,sys; from pathlib import Path; [ast.parse(Path(p).read_text(encoding="utf-8")) for p in sys.argv[1:]]' (Join-Path $controller 'diagnostic-data.py') (Join-Path $controller 'diagnostic_receipt.py')
+          if ($LASTEXITCODE -ne 0) { throw 'Trusted diagnostic data/receipt syntax failed' }
+      - name: Stage only three exact public packages and the pinned Node executable as data
+        id: stage-typert
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $controller = Join-Path $env:RUNNER_TEMP 'typert-public-controller-v1'
+          python -I -B -S (Join-Path $controller 'diagnostic-data.py') stage (Join-Path $controller 'slice.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Public diagnostic input seal failed' }
+      - name: Run the diagnostic fixture only after the full synthetic boundary
+        id: appcontainer-typert-diagnostic
+        shell: pwsh
+        timeout-minutes: 32
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:RUNNER_TEMP 'typert-public-controller-v1/host.ps1')
+      - name: Independently verify removal of exact account, profile, desktop, rules and fixture
+        if: always() && steps.appcontainer-typert-diagnostic.outcome != 'skipped'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:RUNNER_TEMP 'typert-public-controller-v1/verify-cleanup.ps1')
+      - name: Remove the separately staged public data and verify absence
+        if: always() && steps.stage-typert.outcome != 'skipped'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $controller = Join-Path $env:RUNNER_TEMP 'typert-public-controller-v1'
+          python -I -B -S (Join-Path $controller 'diagnostic-data.py') clean-data
+          if ($LASTEXITCODE -ne 0) { throw 'Public diagnostic data cleanup unverified' }
