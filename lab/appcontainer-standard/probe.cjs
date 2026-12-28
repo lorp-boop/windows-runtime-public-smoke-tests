@@ -79,7 +79,7 @@ async function main(){
  checks.ownedStdio=compatibilityResult.ownedStdio;
  checks.junctionProbe=compatibilityResult.junctionProbe;
  checks.junctionModuleCjs=compatibilityResult.junctionModuleCjs;checks.junctionModuleEsm=compatibilityResult.junctionModuleEsm;
- checks.junctionCleanup=compatibilityResult.junctionCleanup;
+ checks.junctionWriteDenied=compatibilityResult.junctionWriteDenied;
  checks.compatibilitySlotCleanup=compatibilityResult.slotCleanup;
  progress('network');const network={};
  for(const c of cfg.canaries){const out=await(c.protocol==='tcp'?tcp(c):udp(c));network[c.key]=out;

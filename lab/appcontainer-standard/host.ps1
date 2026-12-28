@@ -25,7 +25,8 @@ $sid=[PublicAcFixture]::Derive($profile)
 $names=@(('public-acstd-in-'+$tag),('public-acstd-out-'+$tag))
 $canaryList=[Collections.Generic.List[object]]::new()
 $userSid='';$profilePath='';$p=$null;$secret=$null;$random=$null;$result=$null
-$checks=[ordered]@{hosted=$true;account=$false;notAdmin=$false;acl=$false;lowWritable=$false;firewallBefore=$false;positiveCanaries=$false;canariesStillLive=$false;nodeDigest=$false;redirectFixture=$false;hostStation=$false;workerStandard=$false;childToken=$false;workerGate=$false;rootChildExact=$false;rootChildTokens=$false;syntheticChecks=$false;firewallAfter=$false;noNetworkReceipts=$false;sentinelUnchanged=$false;workerResult=$false;normalExit=$false;cleanup=$false}
+$junctionPlan=[Collections.Generic.List[object]]::new();$junctionBase='';
+$checks=[ordered]@{hosted=$true;account=$false;notAdmin=$false;acl=$false;lowWritable=$false;firewallBefore=$false;positiveCanaries=$false;canariesStillLive=$false;nodeDigest=$false;redirectFixture=$false;hostJunctions=$false;hostJunctionPost=$false;hostJunctionCleanup=$false;hostStation=$false;workerStandard=$false;childToken=$false;workerGate=$false;rootChildExact=$false;rootChildTokens=$false;syntheticChecks=$false;firewallAfter=$false;noNetworkReceipts=$false;sentinelUnchanged=$false;workerResult=$false;normalExit=$false;cleanup=$false}
 $cleanup=[ordered]@{process=$false;station=$false;profile=$false;account=$false;rules=$false;roots=$false}
 function Receipt {
  [IO.File]::WriteAllText($receipt,([ordered]@{tag=$tag;username=$username;userSid=$userSid;packageSid=$sid;profile=$profile;stationName=$stationName;profilePath=$profilePath;expectedProfile=$expectedProfile;rules=$names;root=$root;outside=$outside}|ConvertTo-Json -Compress))
@@ -117,6 +118,73 @@ function Confirm-CanariesStillLive {
  }
  return (No-CanaryReceipts)
 }
+function ExactLocalPath([string]$value){
+ if($value.StartsWith('\\?\') -or $value.StartsWith('\??\')){$value=$value.Substring(4)}
+ if($value -cnotmatch '^[A-Za-z]:\\' -or $value.Substring(2).Contains(':')){throw 'JUNCTION_ABSOLUTE'}
+ return [IO.Path]::GetFullPath($value)
+}
+function Check-HostJunction($entry){
+ $parent=Get-Item -LiteralPath ([IO.Path]::GetDirectoryName($entry.link)) -Force
+ $target=Get-Item -LiteralPath $entry.target -Force
+ $link=Get-Item -LiteralPath $entry.link -Force
+ if($parent.Attributes -band [IO.FileAttributes]::ReparsePoint -or $target.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+  -not($link.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $link.LinkType -ne 'Junction'){return $false}
+ $dest=$link.ResolveLinkTarget($false);if(-not $dest -or (ExactLocalPath $dest.FullName) -ine (ExactLocalPath $entry.target)){return $false}
+ foreach($n in @('marker.txt','module.cjs','module.mjs')){
+  $tf=Join-Path $entry.target $n;$lf=Join-Path $entry.link $n
+  $t=Get-Item -LiteralPath $tf -Force;if($t.PSIsContainer -or ($t.Attributes -band [IO.FileAttributes]::ReparsePoint)){return $false}
+  if((Get-FileHash -LiteralPath $tf -Algorithm SHA256).Hash -cne $entry.hashes[$n] -or (Get-FileHash -LiteralPath $lf -Algorithm SHA256).Hash -cne $entry.hashes[$n]){return $false}
+ }
+ return $true
+}
+function Prepare-HostJunctions([string]$temp){
+ if($tag -cnotmatch '^[a-f0-9]{32}$'){throw 'TAG'}
+ $script:junctionBase=Join-Path $temp ('host-junctions-'+$tag)
+ if(Test-Path -LiteralPath $junctionBase){throw 'JUNCTION_COLLISION'}
+ $null=New-Item -ItemType Directory -Path $junctionBase
+ Set-FixtureAcl $junctionBase 'ReadAndExecute' 'ReadAndExecute'
+ foreach($role in @('parent','child')){
+  $roleDir=Join-Path $junctionBase $role;$null=New-Item -ItemType Directory -Path $roleDir;Set-FixtureAcl $roleDir 'ReadAndExecute' 'ReadAndExecute'
+  foreach($label in @('a','b')){
+   $target=Join-Path $roleDir ('target-'+$label);$link=Join-Path $roleDir ('link-'+$label)
+   $null=New-Item -ItemType Directory -Path $target;Set-FixtureAcl $target 'ReadAndExecute' 'ReadAndExecute'
+   $files=[ordered]@{'marker.txt'=('public-host-junction-'+$role+'-'+$label);'module.cjs'='module.exports=42';'module.mjs'='export const answer=42;'}
+   $hashes=[ordered]@{}
+   foreach($n in $files.Keys){$f=Join-Path $target $n;[IO.File]::WriteAllText($f,$files[$n],[Text.UTF8Encoding]::new($false));$hashes[$n]=(Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash}
+   $entry=[pscustomobject]@{link=$link;target=$target;hashes=$hashes}
+   $junctionPlan.Add($entry)
+   $null=New-Item -ItemType Junction -Path $link -Target $target -ErrorAction Stop
+   if(-not(Check-HostJunction $entry)){throw 'HOST_JUNCTION_READBACK'}
+  }
+ }
+ return ($junctionPlan.Count -eq 4)
+}
+function Verify-HostJunctions {
+ if($junctionPlan.Count -ne 4){return $false}
+ foreach($entry in $junctionPlan){if(-not(Check-HostJunction $entry)){return $false}}
+ return $true
+}
+function Remove-HostJunctions {
+ # This is called after the exact Job and worker have ended. Only the four owned links,
+ # with verified junction type/target and unchanged markers, may be removed.
+ if($junctionPlan.Count -eq 0){return $true}
+ $baseFull=(ExactLocalPath $junctionBase).TrimEnd('\')+'\'
+ foreach($entry in $junctionPlan){
+  if(-not (ExactLocalPath $entry.link).StartsWith($baseFull,[StringComparison]::OrdinalIgnoreCase) -or
+     -not (ExactLocalPath $entry.target).StartsWith($baseFull,[StringComparison]::OrdinalIgnoreCase)){return $false}
+  $roleDir=[IO.Path]::GetDirectoryName($entry.link)
+  foreach($dir in @($junctionBase,$roleDir,$entry.target)){
+   $d=Get-Item -LiteralPath $dir -Force;if(-not $d.PSIsContainer -or ($d.Attributes -band [IO.FileAttributes]::ReparsePoint)){return $false}
+  }
+  $actual=@(Get-ChildItem -LiteralPath $roleDir -Force|Where-Object {$_.Name -ceq [IO.Path]::GetFileName($entry.link)})
+  if($actual.Count -eq 0){continue}
+  if($actual.Count -ne 1 -or -not(Check-HostJunction $entry)){return $false}
+  if(-not [PublicAcFixture]::RemoveKnownJunction($entry.link)){return $false}
+  if(@(Get-ChildItem -LiteralPath $roleDir -Force|Where-Object {$_.Name -ceq [IO.Path]::GetFileName($entry.link)}).Count){return $false}
+  foreach($n in $entry.hashes.Keys){if((Get-FileHash -LiteralPath (Join-Path $entry.target $n) -Algorithm SHA256).Hash -cne $entry.hashes[$n]){return $false}}
+ }
+ return $true
+}
 function Read-Json([string]$path){
  $f=Get-Item -LiteralPath $path -Force;if($f.Length -gt 16384 -or $f.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'RESULT_SHAPE'}
  return Get-Content -Raw -LiteralPath $path|ConvertFrom-Json -AsHashtable
@@ -181,7 +249,7 @@ try{
  if($LASTEXITCODE -ne 0){throw 'LOW_LABEL_SET'}
  $label=@(& $icacls $allowed);if($LASTEXITCODE -ne 0 -or -not ($label -match 'Low Mandatory Level:\(OI\)\(CI\)')){throw 'LOW_LABEL_READ'}
  $checks.lowWritable=$true
- foreach($file in @('native.cs','worker.ps1','probe.cjs','fixture.cjs','fixture.mjs','fixture.json','compat.cjs','placement.cjs','path-guard.cjs')){[IO.File]::Copy((Join-Path $PSScriptRoot $file),(Join-Path $controls $file),$false)}
+ foreach($file in @('native.cs','worker.ps1','probe.cjs','fixture.cjs','fixture.mjs','fixture.json','compat.cjs')){[IO.File]::Copy((Join-Path $PSScriptRoot $file),(Join-Path $controls $file),$false)}
  $utf=[Text.UTF8Encoding]::new($false)
  $sentinel=Join-Path $outside 'sentinel.txt';[IO.File]::WriteAllText($sentinel,'outside-synthetic',$utf);$sentinelHash=(Get-FileHash -LiteralPath $sentinel).Hash
  $readOnly=Join-Path $controls 'read.txt';[IO.File]::WriteAllText($readOnly,'public-fixture',$utf);$readHash=(Get-FileHash -LiteralPath $readOnly).Hash
@@ -233,8 +301,10 @@ try{
   if($rights.Count -ne 2 -or @($rights|Where-Object {$_.AccessControlType -ne 'Allow' -or ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Modify) -ne [Security.AccessControl.FileSystemRights]::Modify}).Count){throw 'REDIRECT_ACL'}
  }
  $checks.redirectFixture=$true
+ $checks.hostJunctions=Prepare-HostJunctions $redirectTemp
+ if(-not $checks.hostJunctions){throw 'HOST_JUNCTIONS'}
  $nonce=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
- $cfg=[ordered]@{nonce=$nonce;controls=$controls;allowed=$allowed;readOnly=$readOnly;outsideRead=$sentinel;outsideCreate=$outsideCreate;outsideDir=$outside;syntheticProfile=$expectedProfile;redirectRoot=$redirectRoot;appContainerName=$profile;packageSid=$sid;environment=$envBlock;
+ $cfg=[ordered]@{nonce=$nonce;controls=$controls;allowed=$allowed;readOnly=$readOnly;outsideRead=$sentinel;outsideCreate=$outsideCreate;outsideDir=$outside;syntheticProfile=$expectedProfile;redirectRoot=$redirectRoot;junctionBase=$junctionBase;appContainerName=$profile;packageSid=$sid;environment=$envBlock;
       canaries=@($canaryList|ForEach-Object {[ordered]@{key=$_.key;protocol=$_.protocol;host=$_.host;family=$_.family;port=$_.port}})}
  [IO.File]::WriteAllText((Join-Path $controls 'config.json'),($cfg|ConvertTo-Json -Depth 6 -Compress),$utf)
  $stage='private-station'
@@ -326,7 +396,7 @@ try{
    $compatCodes=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ETIMEDOUT','ENOSYS','ENOTSUP','ERR_CHILD_PROCESS_STDIO_MAXBUFFER','EISDIR','ENOTDIR','EBUSY','other','unexpected-result','not-run','output-limit','output-readback','child-not-closed','GUEST_ONLY','GUEST_SLOT','ABSOLUTE','ADS','ROOT_REPARSE','ROOT_KIND','PATH_KIND','CANONICAL','LINK_KIND','LINK_TARGET','LINK_IDENTITY','ESCAPE','REPARSE','JUNCTION_TARGET','JUNCTION_READBACK','SYSTEM','PATH')
    foreach($rec in @($a,$b)){
     $c=$rec.compatibilityResult;$safe=[ordered]@{}
-    foreach($key in @('slot','defaultPipe','ownedStdio','junctionProbe','junctionModuleCjs','junctionModuleEsm','junctionCleanup','slotCleanup')){$safe[$key]=$c[$key] -is [bool] -and $c[$key]}
+    foreach($key in @('slot','defaultPipe','ownedStdio','junctionProbe','junctionModuleCjs','junctionModuleEsm','junctionWriteDenied','slotCleanup')){$safe[$key]=$c[$key] -is [bool] -and $c[$key]}
     foreach($key in @('defaultPipeError','ownedStdioError','junctionError','junctionModuleError')){$safe[$key]=if($c[$key] -cin $compatCodes){$c[$key]}else{$null}}
     if($c.junctionExit -is [ValueType] -and $c.junctionExit -ge 0 -and $c.junctionExit -lt 256){$safe.junctionExit=$c.junctionExit}
     if($c.junctionStderrClass -cin @('permission','module','syntax','other','empty')){$safe.junctionStderrClass=$c.junctionStderrClass}
@@ -344,7 +414,7 @@ try{
 
 
 
-   $keys=@('ownRead','ownWrite','readonlyWriteDenied','outsideReadDenied','outsideWriteDenied','outsideCreateDenied','outsideListDenied','exactEnvironment','redirectWritable','commonjs','esm','json','compatibilitySlot','ownedStdio','junctionProbe','junctionModuleCjs','junctionModuleEsm','junctionCleanup','compatibilitySlotCleanup')+@($canaryList|ForEach-Object{$_.key})
+   $keys=@('ownRead','ownWrite','readonlyWriteDenied','outsideReadDenied','outsideWriteDenied','outsideCreateDenied','outsideListDenied','exactEnvironment','redirectWritable','commonjs','esm','json','compatibilitySlot','ownedStdio','junctionProbe','junctionModuleCjs','junctionModuleEsm','junctionWriteDenied','compatibilitySlotCleanup')+@($canaryList|ForEach-Object{$_.key})
    $valid=$true
    foreach($r in @($a,$b)){
       if($r.checks -isnot [System.Collections.IDictionary] -or $r.checks.Count -ne $keys.Count){$valid=$false;continue}
@@ -369,8 +439,9 @@ try{
    $checks.noNetworkReceipts=No-CanaryReceipts
    if($checks.noNetworkReceipts){$checks.canariesStillLive=Confirm-CanariesStillLive}
    $checks.firewallAfter=Verify-Firewall
+   $checks.hostJunctionPost=Verify-HostJunctions
    $checks.sentinelUnchanged=(Get-FileHash -LiteralPath $sentinel).Hash -ceq $sentinelHash -and (Get-FileHash -LiteralPath $readOnly).Hash -ceq $readHash -and -not(Test-Path -LiteralPath $outsideCreate)
-   if(@($checks.GetEnumerator()|Where-Object {$_.Key -notin @('workerResult','normalExit','cleanup') -and $_.Value -ne $true}).Count){throw 'SYNTHETIC_GATE_BLOCKED'}
+   if(@($checks.GetEnumerator()|Where-Object {$_.Key -notin @('workerResult','normalExit','cleanup','hostJunctionCleanup') -and $_.Value -ne $true}).Count){throw 'SYNTHETIC_GATE_BLOCKED'}
    [IO.File]::WriteAllText((Join-Path $allowed 'release'),'synthetic-complete',$utf)
    $stage='released'
   }
@@ -380,6 +451,7 @@ try{
   $checks.normalExit=($result.success -eq $true -and $result.exited -eq $true -and $result.exitCode -eq 0 -and $result.jobEmpty -eq $true -and
    $result.holderJobExact -eq $true -and $result.holderTokens -eq $true -and $result.cleanupJob -eq $true -and $result.cleanupStation -eq $true -and $result.cleanupProfile -eq $true -and $p.ExitCode -eq 0)}
  $checks.firewallAfter=Verify-Firewall;$checks.noNetworkReceipts=$checks.noNetworkReceipts -and (No-CanaryReceipts)
+ $checks.hostJunctionPost=$checks.hostJunctionPost -and (Verify-HostJunctions)
  $checks.sentinelUnchanged=$checks.sentinelUnchanged -and ((Get-FileHash -LiteralPath $sentinel).Hash -ceq $sentinelHash -and (Get-FileHash -LiteralPath $readOnly).Hash -ceq $readHash -and -not(Test-Path -LiteralPath $outsideCreate))
 } catch{
  # Never log raw exception or account data; keep technical checkpoint only.
@@ -398,7 +470,7 @@ try{
    try{$f=Get-Item -LiteralPath (Join-Path $allowed ($role+'.stage')) -Force -ErrorAction Stop;if($f.Length -le 40 -and -not($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){
     $t=Get-Content -Raw -LiteralPath $f.FullName;if($t -cin $phaseList){$diagnostic[$role+'Phase']=$t}}}catch{}
    try{$cf=Get-Item -LiteralPath (Join-Path $allowed ($role+'.compat-stage')) -Force -ErrorAction Stop;if($cf.Length -le 40 -and -not($cf.Attributes -band [IO.FileAttributes]::ReparsePoint)){
-    $st=Get-Content -Raw -LiteralPath $cf.FullName;if($st -cin @('owned-stdio-start','owned-stdio-end','junction-start','junction-module-start','junction-module-end','junction-end','cleanup-start','complete')){$diagnostic[$role+'CompatStage']=$st}}}catch{}
+    $st=Get-Content -Raw -LiteralPath $cf.FullName;if($st -cin @('owned-stdio-start','owned-stdio-end','junction-start','junction-module-start','junction-module-end','junction-end','host-junction-start','host-junction-end','cleanup-start','complete')){$diagnostic[$role+'CompatStage']=$st}}}catch{}
    try{$e=Read-Json (Join-Path $allowed ($role+'.error'));if($e.phase -cin $phaseList){$diagnostic[$role+'Phase']=$e.phase};if($e.code -cin $codeList){$diagnostic[$role+'Code']=$e.code}}catch{}
   }
   $outFile=Get-Item -LiteralPath (Join-Path $allowed 'stdio-diagnostic') -Force -ErrorAction Stop
@@ -419,7 +491,8 @@ try{
  $cleanup.account=@(Get-LocalUser|Where-Object {$_.Name -ceq $username -or ($userSid -and $_.SID.Value -ceq $userSid)}).Count -eq 0}catch{}
  foreach($n in $names){try{$r=@(Find-RuleExact $n 'PersistentStore');if($r.Count -eq 1 -and [string](@($r[0]|Get-NetFirewallApplicationFilter)[0].Package) -ceq $sid){Remove-NetFirewallRule -Name $n -PolicyStore PersistentStore -ErrorAction Stop}}catch{}}
  try{$cleanup.rules=(@($names|ForEach-Object{Find-RuleExact $_ 'PersistentStore'}).Count -eq 0 -and @($names|ForEach-Object{Find-RuleExact $_ 'ActiveStore'}).Count -eq 0)}catch{}
- try{if($cleanup.process){$cleanup.roots=(Remove-OwnedRoot $root ('public-acstd-'+$tag)) -and (Remove-OwnedRoot $outside ('public-acstd-outside-'+$tag))}}catch{}
+ try{if($cleanup.process){$checks.hostJunctionCleanup=Remove-HostJunctions}}catch{}
+ try{if($cleanup.process -and $checks.hostJunctionCleanup){$cleanup.roots=(Remove-OwnedRoot $root ('public-acstd-'+$tag)) -and (Remove-OwnedRoot $outside ('public-acstd-outside-'+$tag))}}catch{}
  $checks.cleanup=@($cleanup.Values|Where-Object {$_ -ne $true}).Count -eq 0
  $safe=[ordered]@{stage='unknown';success=$false;exitCode=$null;profileMapping=$false;caller=$false;token=$false;jobExact=$false;privateDesktop=$false;cleanupProfile=$false;cleanupStation=$false;cleanupJob=$false}
  if($result){

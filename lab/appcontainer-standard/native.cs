@@ -44,6 +44,7 @@ public sealed class PublicAcFixture : IDisposable {
  [DllImport("user32.dll",SetLastError=true,ExactSpelling=true)] static extern bool CloseDesktop(IntPtr desktop);
  [DllImport("user32.dll",SetLastError=true,ExactSpelling=true)] static extern bool CloseWindowStation(IntPtr station);
  [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern bool CreateProcessW(string app,StringBuilder cmd,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr env,string cwd,ref SIX si,out PI pi);
+ [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern bool RemoveDirectoryW(string path);
  [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern IntPtr CreateJobObjectW(IntPtr sa,string name);
  [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true)] static extern bool SetInformationJobObject(IntPtr job,int cls,IntPtr data,uint size);
  [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true)] static extern bool QueryInformationJobObject(IntPtr job,int cls,IntPtr data,uint size,out uint ret);
@@ -248,6 +249,14 @@ public sealed class PublicAcFixture : IDisposable {
   } finally {if(b!=IntPtr.Zero)Marshal.FreeHGlobal(b);if(token!=IntPtr.Zero)CloseHandle(token);if(pid!=Pid&&process!=IntPtr.Zero)CloseHandle(process);}
  }
  // Administrator-side readback of exactly the two owned process identities; no other processes inspected.
+ public static bool RemoveKnownJunction(string at){
+   // Exact one-shot fixture path only; the host checks link tag and target first.
+   var m=System.Text.RegularExpressions.Regex.Match(at,@"^[A-Za-z]:\\public-acstd-([a-f0-9]{32})\\allowed\\Packages\\public\.acfixture\.([a-f0-9]{32})\\AC\\Temp\\host-junctions-([a-f0-9]{32})\\(?:parent|child)\\link-[ab]$");
+   if(!m.Success||m.Groups[1].Value!=m.Groups[2].Value||m.Groups[1].Value!=m.Groups[3].Value)return false;
+   System.IO.FileAttributes a=System.IO.File.GetAttributes(at);
+   if((a&System.IO.FileAttributes.ReparsePoint)==0||(a&System.IO.FileAttributes.Directory)==0)return false;
+   return RemoveDirectoryW(at);
+ }
  public static bool VerifyProcessIdentity(uint pid,string user,string app) {
    IntPtr p=OpenProcess(0x1000,false,pid),t=IntPtr.Zero,b=IntPtr.Zero;
    if(p==IntPtr.Zero)return false;
