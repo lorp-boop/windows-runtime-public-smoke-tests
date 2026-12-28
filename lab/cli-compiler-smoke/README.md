@@ -1,0 +1,3 @@
+# Public compiler smoke
+
+Only synthetic TypeScript fixtures, with a pinned public dependency slice. Hosted Windows Hyper-V, network none, ContainerUser, no mounts, ports or secrets. No package lifecycle is executed. dts:false matches the public CLI configuration and tests the explicit omission of the deprecated dts-resolver. This is not a full harness build or product readiness claim. B01 references, B02 declaration/result, B03 negative type check, B04 tsx, B05 JS bundling. All package code executes only after in-guest identity, network and payload digests pass. No private code or local host data.
