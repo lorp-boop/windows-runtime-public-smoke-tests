@@ -77,6 +77,7 @@ jobs:
           if($image.Id -cne $manifest.doc.config.digest -or $image.Os -ne 'windows' -or $image.Architecture -ne 'amd64' -or $image.OsVersion -notmatch '^10\.0\.26100\.' -or $image.RepoDigests -notcontains $ref){throw 'Image identity verification failed'}
           $probe=@'
           $ErrorActionPreference='Stop'
+          $ProgressPreference='SilentlyContinue'
           function Test-Loop([string]$ip) {
               $address=[System.Net.IPAddress]::Parse($ip)
               $payload=[byte[]](17,42,99)
@@ -87,7 +88,7 @@ jobs:
                   $client=[System.Net.Sockets.TcpClient]::new($address.AddressFamily)
                   $task=$client.ConnectAsync($address,([System.Net.IPEndPoint]$listener.LocalEndpoint).Port)
                   if(-not $task.Wait(2000)){throw 'TCP loopback connect timed out'}
-                  $task.GetAwaiter().GetResult()
+                  [void]$task.GetAwaiter().GetResult()
                   $accept=$listener.AcceptTcpClientAsync()
                   if(-not $accept.Wait(2000)){throw 'TCP loopback accept timed out'}
                   $peer=$accept.Result
@@ -119,7 +120,8 @@ jobs:
           if($addresses.Count -ne 0 -or $defaults.Count -ne 0 -or $dns.Count -ne 0){throw 'Network-none topology not proven'}
           $v4=Test-Loop '127.0.0.1'
           $v6=Test-Loop '::1'
-          [ordered]@{ipv4TcpUdpLoopback=$v4;ipv6TcpUdpLoopback=$v6;nonLoopbackAddressCount=$addresses.Count;defaultRouteCount=$defaults.Count;nonLoopbackDnsCount=$dns.Count;thirdPartyPackagesLoaded=$false}|ConvertTo-Json -Compress
+          $json=([ordered]@{ipv4TcpUdpLoopback=$v4;ipv6TcpUdpLoopback=$v6;nonLoopbackAddressCount=$addresses.Count;defaultRouteCount=$defaults.Count;nonLoopbackDnsCount=$dns.Count;thirdPartyPackagesLoaded=$false}|ConvertTo-Json -Compress)
+          Write-Output ('HYPERV_SYNTHETIC_RESULT_V1:'+$json)
           
           '@
           $enc=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
@@ -156,6 +158,27 @@ jobs:
               $failed=@($check.GetEnumerator()|Where-Object {$_.Value -ne $true}|ForEach-Object Key)
               if($failed.Count){throw ('Container boundary configuration mismatch: '+($failed -join ','))}
           }
+          function Verify-GuestResult([object[]]$lines) {
+              $prefix='HYPERV_SYNTHETIC_RESULT_V1:'
+              $matches=@($lines|Where-Object {$_ -is [string] -and $_.StartsWith($prefix,[StringComparison]::Ordinal)})
+              Write-Host ('Result line count: '+$matches.Count+'; stdout line count: '+$lines.Count)
+              if($matches.Count -ne 1){throw 'Missing or duplicate guest result'}
+              $json=$matches[0].Substring($prefix.Length)
+              if($json.Length -gt 1024){throw 'Guest result exceeds synthetic schema limit'}
+              $result=ConvertFrom-Json -InputObject $json -ErrorAction Stop
+              $expected=[ordered]@{ipv4TcpUdpLoopback=$true;ipv6TcpUdpLoopback=$true;nonLoopbackAddressCount=0;defaultRouteCount=0;nonLoopbackDnsCount=0;thirdPartyPackagesLoaded=$false}
+              if($null -eq $result -or $result -isnot [System.Management.Automation.PSCustomObject] -or @($result.PSObject.Properties).Count -ne $expected.Count){throw 'Unexpected guest result schema'}
+              $checks=[ordered]@{}
+              foreach($key in $expected.Keys){
+                  $prop=$result.PSObject.Properties[$key]
+                  $actual=if($null -ne $prop){$prop.Value}else{$null}
+                  $checks[$key]=if($expected[$key] -is [bool]){($actual -is [bool] -and $actual -eq $expected[$key])}else{(($actual -is [int] -or $actual -is [long]) -and $actual -eq 0)}
+              }
+              Write-Host ('Guest checks: '+($checks|ConvertTo-Json -Compress))
+              $failed=@($checks.GetEnumerator()|Where-Object {$_.Value -ne $true}|ForEach-Object Key)
+              if($failed.Count){throw ('Synthetic result mismatch: '+($failed -join ','))}
+              return $result
+          }
           try {
               $raw=Docker-Checked @('create','--pull','never','--isolation','hyperv','--network','none','--user','ContainerUser','--name',$name,'--entrypoint','powershell.exe',$ref,'-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$enc)
               $id=(@($raw)|Select-Object -Last 1).Trim()
@@ -163,11 +186,10 @@ jobs:
               $before=(Docker-Checked @('container','inspect',$id)|ConvertFrom-Json)[0]
               Verify-Container $before
               $output=Docker-Checked @('start','-a',$id)
-              $result=(@($output)|Select-Object -Last 1)|ConvertFrom-Json
-              if($result.ipv4TcpUdpLoopback -ne $true -or $result.ipv6TcpUdpLoopback -ne $true -or $result.nonLoopbackAddressCount -ne 0 -or $result.defaultRouteCount -ne 0 -or $result.nonLoopbackDnsCount -ne 0 -or $result.thirdPartyPackagesLoaded -ne $false){throw 'Synthetic result mismatch'}
               $after=(Docker-Checked @('container','inspect',$id)|ConvertFrom-Json)[0]
               Verify-Container $after
               if($after.State.Running -or $after.State.ExitCode -ne 0){throw 'Container not cleanly terminated'}
+              $result=Verify-GuestResult @($output)
               [ordered]@{isolation='hyperv';networkMode='none';noMounts=$true;noEndpoints=$true;syntheticResult=$result;thirdPartyPackagesLoaded=$false;runtimeAdmitted=$false}|ConvertTo-Json -Compress -Depth 4
           } finally {
               if($id -and $id -match '^[0-9a-f]{64}$'){
