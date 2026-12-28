@@ -63,16 +63,22 @@ try{
  if($a.nonce -cne $config.nonce -or $b.nonce -cne $config.nonce -or $a.role -cne 'parent' -or $b.role -cne 'child' -or $a.pid -ne $native.Pid -or $b.pid -ne $a.childPid -or $b.pid -eq $native.Pid -or $b.pid -le 0){throw 'HOLDER_IDENTITY'}
  $ids=@($native.JobIds()|Sort-Object);$expected=@(@($native.Pid,[uint32]$b.pid)|Sort-Object)
  $out.holderJobExact=$ids.Count -eq 2 -and ($ids -join ',') -ceq ($expected -join ',')
- $out.holderTokens=$native.TokenConforms($native.Pid) -and $native.TokenConforms([uint32]$b.pid)
- if(-not($out.holderJobExact -and $out.holderTokens)){throw 'HOLDER_TOKEN'}
+ $out.holderJobCount=$ids.Count;$out.holderExpectedMembers=($native.Pid -in $ids -and [uint32]$b.pid -in $ids)
+ $out.holderParentToken=$native.TokenConforms($native.Pid);$out.holderParentStage=$native.LastTokenStage;$out.holderParentPrivilege=$native.LastPrivilegeClass
+ $out.holderChildToken=$native.TokenConforms([uint32]$b.pid);$out.holderChildStage=$native.LastTokenStage;$out.holderChildPrivilege=$native.LastPrivilegeClass
+ $out.holderTokens=$out.holderParentToken -and $out.holderChildToken
+ # Keep the trusted synthetic holders alive briefly for independent host readback.
+ # A nonconforming worker check still prohibits host release and is never promoted.
+
  $out.stage='holder-ready'
- Save-Json (Join-Path $status 'holders.json') ([ordered]@{nonce=$config.nonce;parentPid=$native.Pid;childPid=$b.pid;exactJob=$out.holderJobExact;tokens=$out.holderTokens})
+ Save-Json (Join-Path $status 'holders.json') ([ordered]@{nonce=$config.nonce;parentPid=$native.Pid;childPid=$b.pid;exactJob=$out.holderJobExact;tokens=$out.holderTokens;jobCount=$out.holderJobCount;expectedMembers=$out.holderExpectedMembers;parentToken=$out.holderParentToken;childToken=$out.holderChildToken;parentStage=$out.holderParentStage;childStage=$out.holderChildStage;parentPrivilege=$out.holderParentPrivilege;childPrivilege=$out.holderChildPrivilege})
  $watch=[Diagnostics.Stopwatch]::StartNew()
  while(-not(Test-Path -LiteralPath (Join-Path $allowed 'release'))){
    if($native.Wait(0)){$out.exited=$true;$out.exitCode=$native.ExitCode();throw 'HOLDER_EXIT'}
    if((Test-Path -LiteralPath (Join-Path $controls 'abort')) -or $watch.Elapsed.TotalSeconds -gt 30){throw 'HOST_RELEASE_TIMEOUT'}
    Start-Sleep -Milliseconds 100
  }
+ if(-not($out.holderJobExact -and $out.holderTokens)){throw 'HOLDER_TOKEN'}
  $out.exited=$native.Wait(10000)
  if($out.exited){$out.exitCode=$native.ExitCode()}
  $out.jobEmpty=@($native.JobIds()).Count -eq 0

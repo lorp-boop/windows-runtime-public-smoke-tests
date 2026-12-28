@@ -253,7 +253,17 @@ try{
    if($held.nonce -cne $nonce -or $a.nonce -cne $nonce -or $b.nonce -cne $nonce -or $a.role -cne 'parent' -or $b.role -cne 'child' -or
       $a.pid -ne $ready.childPid -or $a.pid -ne $held.parentPid -or $b.pid -ne $held.childPid -or $b.pid -ne $a.childPid -or $b.pid -le 0 -or $a.pid -eq $b.pid){throw 'HOLDER_IDENTITY'}
    $checks.rootChildExact=$held.exactJob -eq $true -and $held.tokens -eq $true
-   $checks.rootChildTokens=[PublicAcFixture]::VerifyProcessIdentity([uint32]$a.pid,$userSid,$sid) -and [PublicAcFixture]::VerifyProcessIdentity([uint32]$b.pid,$userSid,$sid)
+   $hostParent=[PublicAcFixture]::VerifyProcessIdentity([uint32]$a.pid,$userSid,$sid)
+   $hostChild=[PublicAcFixture]::VerifyProcessIdentity([uint32]$b.pid,$userSid,$sid)
+   $checks.rootChildTokens=$hostParent -and $hostChild
+   $stages=@('PROCESS_OPEN','JOB_MEMBERSHIP','TOKEN_OPEN','APPCONTAINER_FLAG','CAPABILITY_COUNT','SID_MATCH','INTEGRITY','ADMIN_GROUP','PRIVILEGES','CONFORMING')
+   $privs=@('none','SeIncreaseWorkingSetPrivilege','SeTimeZonePrivilege','SeUndockPrivilege','SeShutdownPrivilege','SeDebugPrivilege','SeImpersonatePrivilege','other')
+   $diag=[ordered]@{jobExact=($held.exactJob -eq $true);expectedMembers=($held.expectedMembers -eq $true);jobCount=$null;workerParent=($held.parentToken -eq $true);workerChild=($held.childToken -eq $true);hostParent=$hostParent;hostChild=$hostChild;workerParentStage='unknown';workerChildStage='unknown';workerParentPrivilege='unknown';workerChildPrivilege='unknown'}
+   if($held.jobCount -is [ValueType] -and $held.jobCount -ge 0 -and $held.jobCount -le 512){$diag.jobCount=$held.jobCount}
+   if($held.parentStage -cin $stages){$diag.workerParentStage=$held.parentStage};if($held.childStage -cin $stages){$diag.workerChildStage=$held.childStage}
+   if($held.parentPrivilege -cin $privs){$diag.workerParentPrivilege=$held.parentPrivilege};if($held.childPrivilege -cin $privs){$diag.workerChildPrivilege=$held.childPrivilege}
+   Write-Host ('PUBLIC_ACSTD_HOLDER_TOKEN_DIAGNOSTIC_V1:'+($diag|ConvertTo-Json -Compress))
+
    $keys=@('ownRead','ownWrite','readonlyWriteDenied','outsideReadDenied','outsideWriteDenied','outsideCreateDenied','outsideListDenied','exactEnvironment','commonjs','esm','json')+@($canaryList|ForEach-Object{$_.key})
    $valid=$true
    foreach($r in @($a,$b)){
