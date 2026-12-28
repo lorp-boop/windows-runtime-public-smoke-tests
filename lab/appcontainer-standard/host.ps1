@@ -298,6 +298,27 @@ try{
  if($secret){$secret.Dispose()}
  try{if($p){if(-not $p.HasExited){if($controls -and (Test-Path -LiteralPath $controls)){try{[IO.File]::WriteAllText((Join-Path $controls 'abort'),'stop-synthetic')}catch{}};$null=$p.WaitForExit(5000);if(-not $p.HasExited){$p.Kill($true);$null=$p.WaitForExit(12000)}};$cleanup.process=$p.HasExited;$p.Dispose()}else{$cleanup.process=$true}}catch{}
  try{if(-not $result -and $status -and (Test-Path -LiteralPath (Join-Path $status 'result.json'))){$result=Read-Json (Join-Path $status 'result.json')}}catch{}
+ # Independent diagnostic-only readback. A failure before holder verification is NOT a negative test PASS.
+ $diagnostic=[ordered]@{parentPhase='unknown';parentCode='unknown';childPhase='unknown';childCode='unknown';postNoCanaryReceipts=$false;postSentinelUnchanged=$false}
+ $phaseList=@('config-read','environment','own-write','file-and-module','own-read','own-write-check','readonly','outside','environment-check','module-cjs','module-esm','module-json','network','spawn-child','parent-result','child-result')
+ $codeList=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ERR_MODULE_NOT_FOUND','MODULE_NOT_FOUND','ERR_UNSUPPORTED_ESM_URL_SCHEME','other')
+ try{if($allowed -and (Test-Path -LiteralPath $allowed)){
+  foreach($role in @('parent','child')){
+   try{$f=Get-Item -LiteralPath (Join-Path $allowed ($role+'.stage')) -Force -ErrorAction Stop;if($f.Length -le 40 -and -not($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+    $t=Get-Content -Raw -LiteralPath $f.FullName;if($t -cin $phaseList){$diagnostic[$role+'Phase']=$t}}}catch{}
+   try{$e=Read-Json (Join-Path $allowed ($role+'.error'));if($e.phase -cin $phaseList){$diagnostic[$role+'Phase']=$e.phase};if($e.code -cin $codeList){$diagnostic[$role+'Code']=$e.code}}catch{}
+  }
+  $outFile=Get-Item -LiteralPath (Join-Path $allowed 'stdio-diagnostic') -Force -ErrorAction Stop
+  if($outFile.Length -le 16384 -and -not($outFile.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+    foreach($line in @(Get-Content -LiteralPath $outFile.FullName)){
+     if($line -cmatch '^PUBLIC_ACSTD_NODE_PHASE:([a-z-]+)$' -and $Matches[1] -cin $phaseList){$diagnostic.parentPhase=$Matches[1]}
+     elseif($line -cmatch '^PUBLIC_ACSTD_NODE_ERROR:([a-z-]+):([A-Za-z_]+)$' -and $Matches[1] -cin $phaseList -and $Matches[2] -cin $codeList){$diagnostic.parentPhase=$Matches[1];$diagnostic.parentCode=$Matches[2]}
+    }
+  }
+ }}catch{}
+ try{if($checks.positiveCanaries){$diagnostic.postNoCanaryReceipts=No-CanaryReceipts}}catch{}
+ try{if($sentinelHash -and $readHash){$diagnostic.postSentinelUnchanged=(Get-FileHash -LiteralPath $sentinel).Hash -ceq $sentinelHash -and (Get-FileHash -LiteralPath $readOnly).Hash -ceq $readHash -and -not(Test-Path -LiteralPath $outsideCreate)}}catch{}
+ Write-Host ('PUBLIC_ACSTD_NODE_FAILURE_DIAGNOSTIC_V1:'+($diagnostic|ConvertTo-Json -Compress))
  try{if($cleanup.process){if($ownedStation){$cleanup.station=$ownedStation.CloseOwned();$ownedStation.Dispose()}else{$cleanup.station=[PublicAcFixture]::StationAbsent($stationName)}}}catch{}
  foreach($c in $canaryList){try{if($c.protocol -eq 'tcp'){$c.socket.Stop()}else{$c.socket.Dispose()}}catch{}}
  try{if($cleanup.process){$cleanup.profile=Remove-OwnedProfile}}catch{}
