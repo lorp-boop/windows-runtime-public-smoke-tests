@@ -1,0 +1,3 @@
+# Isolated public security compatibility fixture
+
+Nine synthetic checks for the exact approved security candidate: Hono Node adapter and middleware, legacy MCP SDK server with v2 client handshake/tools, refusal of cross-origin redirect with invented header, fast-uri, fflate, ip-address, protobufjs, qs, and core/server exports. Only IPv4 loopback fixtures, no real credentials or private data. Exact 110 public artifacts; protobufjs uses already verified Node 22 type context under separately resolved scoped override. Node/Hono major compatibility is a targeted smoke, not full parity of Harness. No package lifecycle or host runtime execution, no user PC, no Harness startup. All safety boundaries and archives are independently checked before guest imports.
