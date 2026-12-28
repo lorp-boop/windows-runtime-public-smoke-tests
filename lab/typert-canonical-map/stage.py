@@ -118,7 +118,7 @@ def complete_place(slot, manifest, layer, prior, lib, delta):
         target.parent.mkdir(parents=True, exist_ok=True)
         lib.file_write(target, content.encode("utf-8"))
     check_workspace(slot, layer, lib, contract)
-    host_oracle("seal", slot, lib)
+    # Map is sealed after the host applies and checks read-only ACLs.
 
 
 def inventory(slot, manifest, layer, prior, lib, delta):
@@ -163,6 +163,18 @@ def main(args):
     if action == "place" and len(args) == 4:
         layer.main(args)
         complete_place(Path(rest[2]), prior.load_manifest(Path(rest[0]), lib), layer, prior, lib, delta)
+    elif action == "seal" and len(args) == 3:
+        slot = Path(rest[1])
+        safe_slot(slot, lib)
+        need({item.name for item in slot.iterdir()} == {"source", "compat", "workspace"}, "MAP_PRESEAL_SLOT")
+        manifest = prior.load_manifest(Path(rest[0]), lib)
+        prior.inventory(slot / "source", manifest, lib)
+        checked, _, _ = expected_compatible(slot, manifest, lib, delta)
+        prior.inventory(slot / "compat", checked, lib)
+        check_workspace(slot, layer, lib, json.loads(layer.contract_bytes(lib)))
+        host_oracle("seal", slot, lib)
+        inventory(slot, manifest, layer, prior, lib, delta)
+        print(prior.MANIFEST_SHA)
     elif action == "inventory" and len(args) == 3:
         inventory(Path(rest[1]), prior.load_manifest(Path(rest[0]), lib), layer, prior, lib, delta)
         print(prior.MANIFEST_SHA)

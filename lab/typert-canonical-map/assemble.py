@@ -106,6 +106,18 @@ def assemble(reference, diagnostic, import_only, generation, adapter, output):
         need(data(output / name) == pinned[name], "ASSEMBLED_BASE")
         (output / name).write_bytes(content)
     need(sha(data(host)) == HOST_SHA, "HOST_CHANGED")
+    # Seal after the ACL has been applied; the earlier seal was before the ACL.
+    host_text = data(host).decode("utf-8")
+    fixed_host = replace(host_text, " Set-FixtureAcl $compileSlot 'ReadAndExecute' 'ReadAndExecute'\n", " Set-FixtureAcl $compileSlot 'ReadAndExecute' 'ReadAndExecute'\n Initialize-DiagnosticMap $compileSlot\n").encode("utf-8")
+    need(sha(fixed_host) == "0e4c30e5f91689b70b0a40ce7c225c4a69fcc10b8eb44f4d062df0c68016bfaa", "FIXED_HOST_HASH")
+    host.write_bytes(fixed_host)
+    prepare = output / "prepare.ps1"
+    prepare_raw = data(prepare)
+    need(sha(prepare_raw) == "0f049d84d8d9c1a16259101fcde862412be15e42516cbf1d78da092fa3465b26", "PREPARE_PIN")
+    fixed_prepare = prepare_raw + "\n# The one exact canonical map is sealed only after the parent ACL is verified.\nfunction Initialize-DiagnosticMap([string]$slot){\n if($slot -cne (Join-Path $controls ('typert-import-'+$tag)) -or -not(Fixed-OrdinaryDirectory $root $slot)){throw 'MAP_SEAL_SCOPE'}\n if(Test-Path -LiteralPath (Join-Path $slot 'canonical-map.json')){throw 'MAP_SEAL_COLLISION'}\n if((Invoke-Diagnostic @('seal',(Join-Path $controls 'manifest.json'),$slot)) -cne $script:DiagnosticSliceSha){throw 'MAP_SEAL_FAILED'}\n}\n".encode("utf-8")
+    need(sha(fixed_prepare) == "d7605ae13a8c163e6819f69a5c6b9817748d54cadb58b5d51744cde19ae06d8c", "FIXED_PREPARE_HASH")
+    prepare.write_bytes(fixed_prepare)
+    need(data(host) == fixed_host and data(prepare) == fixed_prepare, "POST_ACL_ASSEMBLY_READBACK")
     print("PUBLIC_TY_CANONICAL_ASSEMBLY_V1:" + sha(data(host)))
 
 
