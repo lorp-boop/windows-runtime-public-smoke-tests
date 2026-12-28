@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   synthetic:
-    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo synthetic boundary instrumented once'
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo synthetic environment contract once'
     runs-on: windows-2025
     timeout-minutes: 18
     steps:
@@ -21,6 +21,11 @@ jobs:
           persist-credentials: false
           submodules: false
           fetch-depth: 1
+      - name: Verify the exact environment comparison with synthetic fixtures
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          & ./lab/network-admission/environment-fixtures.ps1
       - name: Exercise only the passive holder and gated synthetic receipt
         shell: pwsh
         timeout-minutes: 15

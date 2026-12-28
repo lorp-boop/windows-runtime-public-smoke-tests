@@ -78,6 +78,36 @@ function Inspect-Own {
         $items[0].Config.Labels.'org.deepseek-public-lab.nonce' -cne $nonce) { throw 'OWNED_IDENTITY_MISMATCH' }
     return $items[0]
 }
+# Inspect only the declared image and container configuration, never the host environment.
+function Read-DeclaredEnvironment($config) {
+    $map=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if ($config -isnot [System.Management.Automation.PSCustomObject]) {return @{valid=$false;map=$map}}
+    $prop=$config.PSObject.Properties['Env']
+    if ($null -eq $prop) {return @{valid=$false;map=$map}}
+    $rows=$prop.Value
+    if ($null -eq $rows) {return @{valid=$true;map=$map}}
+    if ($rows -isnot [System.Array]) {return @{valid=$false;map=$map}}
+    foreach ($row in $rows) {
+        if ($row -isnot [string] -or $row.IndexOf('=') -le 0) {return @{valid=$false;map=$map}}
+        $cut=$row.IndexOf('='); $key=$row.Substring(0,$cut); $value=$row.Substring($cut+1)
+        if ($key -notmatch '^(PATH|PATHEXT|COMSPEC|SYSTEMROOT|WINDIR|SYSTEMDRIVE|TEMP|TMP|USERNAME|USERDOMAIN|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS)$' -or
+            $map.ContainsKey($key)) {return @{valid=$false;map=$map}}
+        $map.Add($key,$value)
+    }
+    return @{valid=$true;map=$map}
+}
+function Compare-DeclaredEnvironment($imageConfig,$containerConfig) {
+    $a=Read-DeclaredEnvironment $imageConfig
+    $b=Read-DeclaredEnvironment $containerConfig
+    $same=$a.valid -and $b.valid -and ($a.map.Count -eq $b.map.Count)
+    if ($same) {
+        foreach ($key in $a.map.Keys) {
+            if (-not $b.map.ContainsKey($key) -or $b.map[$key] -cne $a.map[$key]) {$same=$false;break}
+        }
+    }
+    return [ordered]@{imageValid=[bool]$a.valid;containerValid=[bool]$b.valid;imageCount=$a.map.Count;containerCount=$b.map.Count;exactMatch=[bool]$same}
+}
+
 function Measure-Own([bool]$Physical) {
     $seen = Inspect-Own
     $s = $seen.NetworkSettings
@@ -111,6 +141,7 @@ function Measure-Own([bool]$Physical) {
     foreach ($field in @('Binds','PortBindings','Privileged','PublishAllPorts','VolumesFrom')) {
         if (-not (Has-Property $seen.HostConfig $field)) { throw 'BOUNDARY_FIELDS_UNKNOWN' }
     }
+    $environmentEvidence=Compare-DeclaredEnvironment $image.Config $seen.Config
     $checks = [ordered]@{
         hyperv=($seen.HostConfig.Isolation -ceq 'hyperv')
         user=($seen.Config.User -ceq 'ContainerUser')
@@ -122,40 +153,11 @@ function Measure-Own([bool]$Physical) {
             (Test-EmptyCollection $seen.Config.ExposedPorts) -and ($seen.HostConfig.PublishAllPorts -is [bool]) -and
             -not $seen.HostConfig.PublishAllPorts)
         privilege=(($seen.HostConfig.Privileged -is [bool]) -and -not $seen.HostConfig.Privileged)
-        environment=(@($seen.Config.Env | Where-Object {
-            $_ -notmatch '^(PATH|PATHEXT|COMSPEC|SYSTEMROOT|WINDIR|SYSTEMDRIVE|TEMP|TMP|USERNAME|USERDOMAIN|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS)='
-        }).Count -eq 0)
+        environment=$environmentEvidence.exactMatch
     }
-
-    # Diagnostic instrumentation only: original Boolean checks and gate remain unchanged.
-    $imageEnv=@($image.Config.Env | Where-Object {$null -ne $_})
-    $containerEnv=@($seen.Config.Env | Where-Object {$null -ne $_})
-    $imageMap=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $containerMap=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $validEnv=$true
-    foreach($pair in @(@{values=$imageEnv;map=$imageMap},@{values=$containerEnv;map=$containerMap})){
-        foreach($row in $pair.values){
-            if($row -isnot [string] -or $row.IndexOf('=') -le 0){$validEnv=$false;continue}
-            $cut=$row.IndexOf('=');$key=$row.Substring(0,$cut);$value=$row.Substring($cut+1)
-            if($pair.map.ContainsKey($key)){$validEnv=$false;continue}
-            $pair.map.Add($key,$value)
-        }
-    }
-    $extra=@($containerMap.Keys | Where-Object {-not $imageMap.ContainsKey($_)})
-    $missing=@($imageMap.Keys | Where-Object {-not $containerMap.ContainsKey($_)})
-    $changed=@($containerMap.Keys | Where-Object {$imageMap.ContainsKey($_) -and $containerMap[$_] -cne $imageMap[$_]})
-    $unexpected=@($containerMap.Keys | Where-Object {$_ -notmatch '^(PATH|PATHEXT|COMSPEC|SYSTEMROOT|WINDIR|SYSTEMDRIVE|TEMP|TMP|USERNAME|USERDOMAIN|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS)$'})
-    $sensitive=@($containerMap.Keys | Where-Object {$_ -match '(?i)(TOKEN|PASSWORD|SECRET|PROXY|AUTH|CREDENTIAL|API_KEY|PRIVATE_KEY|^(?:GITHUB_|ACTIONS_|RUNNER_))'})
-    # Only names inherited exactly from the public pinned image may be named; never values,
-    # never log names of injected or suspicious variables.
-    $inheritedUnexpected=@($unexpected|Where-Object {$imageMap.ContainsKey($_) -and $containerMap[$_] -ceq $imageMap[$_] -and $_ -notin $sensitive -and $_ -match '^[A-Za-z0-9_]{1,80}$'}|Sort-Object)
-    $diag=[ordered]@{
-        phase=[string]$seen.State.Status;checks=$checks
-        bindingDetails=[ordered]@{binds=(Test-EmptyCollection $seen.HostConfig.Binds);volumesFrom=(Test-EmptyCollection $seen.HostConfig.VolumesFrom);mounts=(Test-EmptyCollection $seen.HostConfig.Mounts);volumes=(Test-EmptyCollection $seen.Config.Volumes)}
-        portDetails=[ordered]@{host=(Test-EmptyCollection $seen.HostConfig.PortBindings);observed=(Test-EmptyCollection $s.Ports);exposed=(Test-EmptyCollection $seen.Config.ExposedPorts);publishAllBoolean=($seen.HostConfig.PublishAllPorts -is [bool]);publishAllFalse=($seen.HostConfig.PublishAllPorts -eq $false)}
-        env=[ordered]@{wellFormed=$validEnv;imageCount=$imageMap.Count;containerCount=$containerMap.Count;extraCount=$extra.Count;missingCount=$missing.Count;changedCount=$changed.Count;unexpectedCount=$unexpected.Count;sensitiveNameCount=$sensitive.Count;publicImageInheritedUnexpectedNames=$inheritedUnexpected}
-    }
-    Write-Host ('PUBLIC_NET_BOUNDARY_DIAGNOSTIC_V1:'+($diag|ConvertTo-Json -Compress -Depth 6))
+    Write-Host ('PUBLIC_NET_BOUNDARY_DIAGNOSTIC_V2:'+([ordered]@{
+        phase=[string]$seen.State.Status;checks=$checks;env=$environmentEvidence
+    }|ConvertTo-Json -Compress -Depth 4))
     $stamp=$seen.State.StartedAt
     if ($stamp -is [DateTime]) {
         $stamp=$stamp.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'",[Globalization.CultureInfo]::InvariantCulture)
