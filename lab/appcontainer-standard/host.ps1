@@ -25,7 +25,7 @@ $sid=[PublicAcFixture]::Derive($profile)
 $names=@(('public-acstd-in-'+$tag),('public-acstd-out-'+$tag))
 $canaryList=[Collections.Generic.List[object]]::new()
 $userSid='';$profilePath='';$p=$null;$secret=$null;$random=$null;$result=$null
-$checks=[ordered]@{hosted=$true;account=$false;notAdmin=$false;acl=$false;lowWritable=$false;firewallBefore=$false;positiveCanaries=$false;nodeDigest=$false;hostStation=$false;workerStandard=$false;childToken=$false;workerGate=$false;rootChildExact=$false;rootChildTokens=$false;syntheticChecks=$false;firewallAfter=$false;noNetworkReceipts=$false;sentinelUnchanged=$false;workerResult=$false;normalExit=$false;cleanup=$false}
+$checks=[ordered]@{hosted=$true;account=$false;notAdmin=$false;acl=$false;lowWritable=$false;firewallBefore=$false;positiveCanaries=$false;canariesStillLive=$false;nodeDigest=$false;hostStation=$false;workerStandard=$false;childToken=$false;workerGate=$false;rootChildExact=$false;rootChildTokens=$false;syntheticChecks=$false;firewallAfter=$false;noNetworkReceipts=$false;sentinelUnchanged=$false;workerResult=$false;normalExit=$false;cleanup=$false}
 $cleanup=[ordered]@{process=$false;station=$false;profile=$false;account=$false;rules=$false;roots=$false}
 function Receipt {
  [IO.File]::WriteAllText($receipt,([ordered]@{tag=$tag;username=$username;userSid=$userSid;packageSid=$sid;profile=$profile;stationName=$stationName;profilePath=$profilePath;expectedProfile=$expectedProfile;rules=$names;root=$root;outside=$outside}|ConvertTo-Json -Compress))
@@ -99,6 +99,24 @@ function No-CanaryReceipts {
  return $true
 }
 
+function Confirm-CanariesStillLive {
+ foreach($c in $canaryList){
+   $address=[Net.IPAddress]::Parse($c.host)
+   if($c.protocol -eq 'tcp'){
+    if(-not $c.socket.Server.IsBound -or $c.socket.LocalEndpoint.Port -ne $c.port -or $c.socket.Pending()){return $false}
+    $client=[Net.Sockets.TcpClient]::new($address.AddressFamily)
+    try{$t=$client.ConnectAsync($address,$c.port);if(-not $t.Wait(2000) -or -not $client.Connected -or -not $c.socket.Pending()){return $false};$accepted=$c.socket.AcceptTcpClient();$accepted.Dispose()}finally{$client.Dispose()}
+   }else{
+    if($c.socket.Client.LocalEndPoint.Port -ne $c.port -or $c.socket.Available -ne 0){return $false}
+    $sender=[Net.Sockets.UdpClient]::new($address.AddressFamily)
+    try{$bytes=[Text.Encoding]::ASCII.GetBytes('positive-host-fixture-post');if($sender.Send($bytes,$bytes.Length,[Net.IPEndPoint]::new($address,$c.port)) -ne $bytes.Length){return $false}
+       $c.socket.Client.ReceiveTimeout=2000;$ep=[Net.IPEndPoint]::new($address,0);$rx=$c.socket.Receive([ref]$ep)
+       if([Text.Encoding]::ASCII.GetString($rx) -cne 'positive-host-fixture-post'){return $false}
+    }finally{$sender.Dispose()}
+   }
+ }
+ return (No-CanaryReceipts)
+}
 function Read-Json([string]$path){
  $f=Get-Item -LiteralPath $path -Force;if($f.Length -gt 16384 -or $f.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'RESULT_SHAPE'}
  return Get-Content -Raw -LiteralPath $path|ConvertFrom-Json -AsHashtable
@@ -279,14 +297,17 @@ try{
      $extraEvidence.Add([ordered]@{class=$class;signature=$signed;appContainerToken=$token})
     }
    }
+   $extraExact=$extras.Count -eq 1 -and $extraEvidence.Count -eq 1 -and $extraEvidence[0].class -ceq 'conhost.exe' -and $extraEvidence[0].signature -eq $true -and $extraEvidence[0].appContainerToken -eq $true -and $held.extraToken -eq $true
+   $checks.rootChildExact=$checks.rootChildExact -and $extraExact
+   $checks.rootChildTokens=$checks.rootChildTokens -and $extraExact
    Write-Host ('PUBLIC_ACSTD_EXTRA_JOB_DIAGNOSTIC_V1:'+([ordered]@{count=$extras.Count;examples=@($extraEvidence.ToArray())}|ConvertTo-Json -Compress -Depth 4))
    $envKeys=@('SYSTEMROOT','WINDIR','SYSTEMDRIVE','PATH','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA')
    $extraKeys=@('COMSPEC','PATHEXT','PROCESSOR_ARCHITECTURE','PROCESSOR_IDENTIFIER','PROCESSOR_LEVEL','PROCESSOR_REVISION','NUMBER_OF_PROCESSORS','OS','USERNAME','USERDOMAIN','USERDOMAIN_ROAMINGPROFILE','COMPUTERNAME','HOMEDRIVE','HOMEPATH','PSMODULEPATH','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMW6432','ALLUSERSPROFILE','PUBLIC','SESSIONNAME','SYSTEMROOT','WINDIR','SYSTEMDRIVE','PATH','TEMP','TMP','APPDATA','LOCALAPPDATA','USERPROFILE','=C:')
    $netCodes=@('EACCES','EPERM','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH','ETIMEDOUT','EADDRNOTAVAIL','ECONNRESET','EAFNOSUPPORT','EINVAL','UNKNOWN','other')
    $ev=[ordered]@{}
    foreach($rec in @($a,$b)){
-    $e=$rec.environmentEvidence;$safeE=[ordered]@{expectedCount=$e.expectedCount;actualCount=$e.actualCount;missing=@($e.missing|Where-Object {$_ -cin $envKeys});changed=@($e.changed|Where-Object {$_ -cin $envKeys});changedClass=[ordered]@{};extraKnown=@($e.extraKnown|Where-Object {$_ -cin $extraKeys});extraUnknown=$e.extraUnknown;secretLike=$e.secretLike;netCodes=[ordered]@{}}
-    foreach($key in $safeE.changed){if($e.changedClass[$key] -cin @('fixture','synthetic-profile','system-root','other')){$safeE.changedClass[$key]=$e.changedClass[$key]}}
+    $e=$rec.environmentEvidence;$safeE=[ordered]@{expectedCount=$e.expectedCount;actualCount=$e.actualCount;missing=@($e.missing|Where-Object {$_ -cin $envKeys});changed=@($e.changed|Where-Object {$_ -cin $envKeys});changedClass=[ordered]@{};equivalentPaths=[ordered]@{};extraKnown=@($e.extraKnown|Where-Object {$_ -cin $extraKeys});extraUnknown=$e.extraUnknown;secretLike=$e.secretLike;netCodes=[ordered]@{}}
+    foreach($key in $safeE.changed){if($e.changedClass[$key] -cin @('fixture','synthetic-profile','system-root','other')){$safeE.changedClass[$key]=$e.changedClass[$key]};if($key -cin @('TEMP','TMP','LOCALAPPDATA')){$safeE.equivalentPaths[$key]=$e.equivalentPaths[$key] -is [bool] -and $e.equivalentPaths[$key]}}
     foreach($c in $canaryList){$code=$rec.networkCodes[$c.key];if($code -cin $netCodes){$safeE.netCodes[$c.key]=$code}}
     $ev[$rec.role]=$safeE
    }
@@ -316,6 +337,7 @@ try{
 
    Start-Sleep -Milliseconds 500
    $checks.noNetworkReceipts=No-CanaryReceipts
+   if($checks.noNetworkReceipts){$checks.canariesStillLive=Confirm-CanariesStillLive}
    $checks.firewallAfter=Verify-Firewall
    $checks.sentinelUnchanged=(Get-FileHash -LiteralPath $sentinel).Hash -ceq $sentinelHash -and (Get-FileHash -LiteralPath $readOnly).Hash -ceq $readHash -and -not(Test-Path -LiteralPath $outsideCreate)
    if(@($checks.GetEnumerator()|Where-Object {$_.Key -notin @('workerResult','normalExit','cleanup') -and $_.Value -ne $true}).Count){throw 'SYNTHETIC_GATE_BLOCKED'}

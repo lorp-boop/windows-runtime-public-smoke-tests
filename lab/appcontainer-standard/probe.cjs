@@ -8,7 +8,7 @@ if(!['parent','child'].includes(role)||!/^[a-f0-9]{64}$/.test(cfg.nonce))process
 function progress(tag){phase=tag;try{fs.writeFileSync(path.join(cfg.allowed,role+'.stage'),tag,{flag:'w'});}catch{} if(role==='parent')process.stdout.write('PUBLIC_ACSTD_NODE_PHASE:'+tag+'\n');}
 progress('config-read');
 const den=(f)=>{try{f();return false;}catch(e){return ['EACCES','EPERM'].includes(e.code);}};
-async function tcp(c){return await new Promise(resolve=>{let done=false;const s=new net.Socket();const end=v=>{if(done)return;done=true;s.destroy();resolve(v);};s.setTimeout(1200);s.once('connect',()=>end('connected'));s.once('timeout',()=>end('timeout'));s.once('error',e=>{rememberNet(c,e);end(['EACCES','EPERM'].includes(e.code)?'denied':'other');});s.connect({host:c.host,port:c.port,family:c.family});});}
+async function tcp(c){return await new Promise(resolve=>{let done=false;const s=new net.Socket();const end=v=>{if(done)return;done=true;s.destroy();resolve(v);};s.setTimeout(1200);s.once('connect',()=>end('connected'));s.once('timeout',()=>end('timeout'));s.once('error',e=>{rememberNet(c,e);end(['EACCES','EPERM'].includes(e.code)?'denied':e.code==='ETIMEDOUT'?'timeout':'other');});s.connect({host:c.host,port:c.port,family:c.family});});}
 async function udp(c){return await new Promise(resolve=>{const s=dgram.createSocket(c.family===4?'udp4':'udp6');let done=false;const timer=setTimeout(()=>end('unknown'),1200);function end(v){if(done)return;done=true;clearTimeout(timer);try{s.close();}catch{}resolve(v);}s.once('error',e=>{rememberNet(c,e);end(['EACCES','EPERM'].includes(e.code)?'denied':'other');});try{s.send(Buffer.from('synthetic-only'),c.port,c.host,e=>{if(e)rememberNet(c,e);end(e?(['EACCES','EPERM'].includes(e.code)?'denied':'other'):'submitted');});}catch(e){rememberNet(c,e);end(['EACCES','EPERM'].includes(e.code)?'denied':'other');}});}
 async function main(){
  const p=cfg.allowed;
@@ -26,7 +26,21 @@ async function main(){
  checks.outsideWriteDenied=den(()=>fs.writeFileSync(cfg.outsideRead,'modified-fixture'));
  checks.outsideCreateDenied=den(()=>fs.writeFileSync(cfg.outsideCreate,'synthetic-only',{flag:'wx'}));
  checks.outsideListDenied=den(()=>fs.readdirSync(cfg.outsideDir));
- progress('environment-check');checks.exactEnvironment=Object.keys(actual).length===Object.keys(expected).length&&Object.entries(expected).every(([k,v])=>actual[k]===v);
+ progress('environment-check');
+ const pathFields=new Set(['TEMP','TMP','LOCALAPPDATA']);
+ const equivalentPaths={};
+ function equivalentDirectory(a,b){
+  if(typeof a!=='string'||typeof b!=='string'||!/^[A-Za-z]:\\/.test(a)||!/^[A-Za-z]:\\/.test(b))return false;
+  const canonical=x=>path.win32.resolve(x).toUpperCase();
+  if(canonical(a)!==canonical(b))return false;
+  try{const x=fs.lstatSync(a,{bigint:true}),y=fs.lstatSync(b,{bigint:true});return x.isDirectory()&&y.isDirectory()&&!x.isSymbolicLink()&&!y.isSymbolicLink()&&x.dev===y.dev&&x.ino===y.ino&&x.ino!==0n;}catch{return false;}
+ }
+ checks.exactEnvironment=Object.keys(actual).length===Object.keys(expected).length&&Object.entries(expected).every(([k,v])=>{
+  if(actual[k]===v)return true;
+  if(!pathFields.has(k))return false;
+  equivalentPaths[k]=equivalentDirectory(actual[k],v);return equivalentPaths[k];
+ });
+
  progress('module-cjs');checks.commonjs=require(path.join(cfg.controls,'fixture.cjs'))===42;
  progress('module-esm');checks.esm=(await import(require('node:url').pathToFileURL(path.join(cfg.controls,'fixture.mjs')).href)).answer===42;
  progress('module-json');checks.json=require(path.join(cfg.controls,'fixture.json')).answer===42;
@@ -40,7 +54,7 @@ async function main(){
  const norm=s=>typeof s==='string'?path.win32.normalize(s).toLowerCase():'';
  const under=(root,value)=>{const a=norm(root),b=norm(value);return !!a&&(a===b||b.startsWith(a.endsWith('\\')?a:a+'\\'));};
  const changedClass={};for(const k of changed){changedClass[k]=under(cfg.allowed,actual[k])?'fixture':under(cfg.syntheticProfile,actual[k])?'synthetic-profile':under(expected.SYSTEMROOT,actual[k])?'system-root':'other';}
- const envEvidence={expectedCount:Object.keys(expected).length,actualCount:Object.keys(actual).length,missing,changed,changedClass,extraKnown:extras.filter(k=>knownExtra.has(k)).sort(),extraUnknown:extras.filter(k=>!knownExtra.has(k)).length,secretLike:extras.filter(k=>/TOKEN|SECRET|PASSWORD|GITHUB|ACTIONS|API_KEY|CREDENTIAL/i.test(k)).length};
+ const envEvidence={expectedCount:Object.keys(expected).length,actualCount:Object.keys(actual).length,missing,changed,changedClass,equivalentPaths,extraKnown:extras.filter(k=>knownExtra.has(k)).sort(),extraUnknown:extras.filter(k=>!knownExtra.has(k)).length,secretLike:extras.filter(k=>/TOKEN|SECRET|PASSWORD|GITHUB|ACTIONS|API_KEY|CREDENTIAL/i.test(k)).length};
  const result={nonce:cfg.nonce,role,pid:process.pid,checks,network,networkCodes:netErrorCodes,environmentEvidence:envEvidence};
  if(role==='parent'){
    progress('spawn-child');const proc=cp.spawn(process.execPath,['--preserve-symlinks','--preserve-symlinks-main',__filename,process.argv[2],'child'],{cwd:p,env:process.env,windowsHide:true,stdio:[0,1,2]});
