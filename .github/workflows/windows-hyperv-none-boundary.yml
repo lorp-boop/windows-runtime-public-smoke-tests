@@ -1,0 +1,158 @@
+name: Public Windows Hyper-V network-none synthetic gate
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-hyperv-none-boundary.yml'
+permissions: {}
+concurrency:
+  group: public-windows-hyperv-none-boundary
+  cancel-in-progress: false
+jobs:
+  synthetic-gate:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Verify Microsoft Server Core identity and synthetic isolation only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'){throw 'Not the authorized hosted Windows runner'}
+          $edition=(Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name EditionID).EditionID
+          $licensed=@(Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID = '55c92734-d682-4d71-983e-d6ec3f16059f' AND LicenseStatus = 1" | Where-Object {$_.Name -match 'Windows'})
+          if($edition -notmatch '^ServerDatacenter' -or $licensed.Count -eq 0){throw 'Datacenter activation prerequisite not verified; no image pull'}
+          $vmms=Get-Service vmms -ErrorAction Stop
+          if($vmms.Status -ne 'Running'){throw 'Hyper-V service unavailable; no image pull'}
+          $null=Get-VMHost -ErrorAction Stop
+          if((Get-Service docker -ErrorAction Stop).Status -ne 'Running'){throw 'Docker service unavailable; no pull'}
+          $docker=(Get-Command docker.exe -ErrorAction Stop).Source
+          $pipe='npipe:////./pipe/docker_engine'
+          $stage=Join-Path $env:RUNNER_TEMP ('public-hyperv-proof-'+[Guid]::NewGuid().ToString('N'))
+          $null=New-Item -ItemType Directory -Path $stage
+          $common=@('--config',$stage,'--host',$pipe)
+          function Docker-Checked([string[]]$Arguments){
+              $output=& $docker @common @Arguments
+              if($LASTEXITCODE -ne 0){throw 'Docker command failed; no fallback to process isolation'}
+              return $output
+          }
+          function Get-McrManifest([string]$ref) {
+              if($ref -ne 'ltsc2025' -and $ref -notmatch '^sha256:[0-9a-f]{64}$'){throw 'Unexpected manifest ref'}
+              $h=[Net.Http.HttpClientHandler]::new()
+              $h.AllowAutoRedirect=$false;$h.UseProxy=$false;$h.UseCookies=$false
+              $c=[Net.Http.HttpClient]::new($h)
+              $c.Timeout=[TimeSpan]::FromSeconds(30)
+              $c.MaxResponseContentBufferSize=4194304
+              try{
+                  $req=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get,('https://mcr.microsoft.com/v2/windows/servercore/manifests/'+$ref))
+                  foreach($type in @('application/vnd.docker.distribution.manifest.list.v2+json','application/vnd.oci.image.index.v1+json','application/vnd.docker.distribution.manifest.v2+json','application/vnd.oci.image.manifest.v1+json')){$req.Headers.Accept.ParseAdd($type)}
+                  $res=$c.SendAsync($req).GetAwaiter().GetResult()
+                  try {
+                      if([int]$res.StatusCode -ne 200){throw 'Official registry manifest request failed'}
+                      $bytes=$res.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+                      if($bytes.Length -eq 0 -or $bytes.Length -gt 4194304){throw 'Manifest size'}
+                      $actual='sha256:'+([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))).ToLowerInvariant()
+                      $declared=@($res.Headers.GetValues('Docker-Content-Digest'))
+                      if($declared.Count -ne 1 -or $declared[0] -cne $actual -or ($ref -ne 'ltsc2025' -and $actual -cne $ref)){throw 'MCR manifest digest mismatch'}
+                      $doc=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json
+                      return @{digest=$actual;doc=$doc}
+                  }finally{$res.Dispose();$req.Dispose()}
+              }finally{$c.Dispose();$h.Dispose()}
+          }
+          $top=Get-McrManifest 'ltsc2025'
+          if($top.doc.manifests){
+              $matches=@($top.doc.manifests | Where-Object {$_.platform.os -eq 'windows' -and $_.platform.architecture -eq 'amd64' -and $_.platform.'os.version' -match '^10\.0\.26100\.'})
+              if($matches.Count -ne 1){throw 'Official LTSC2025 platform candidate ambiguous; no pull'}
+              $manifest=Get-McrManifest $matches[0].digest
+          }else{$manifest=$top}
+          if($manifest.doc.schemaVersion -ne 2 -or $manifest.doc.config.digest -notmatch '^sha256:[0-9a-f]{64}$' -or -not $manifest.doc.layers){throw 'Manifest shape invalid'}
+          foreach($layer in $manifest.doc.layers){if($layer.digest -notmatch '^sha256:[0-9a-f]{64}$' -or [long]$layer.size -le 0){throw 'Unexpected layer descriptor'}}
+          $layerBytes=($manifest.doc.layers|Measure-Object -Property size -Sum).Sum
+          if($layerBytes -gt 10GB){throw 'Image size exceeds bound'}
+          $free=(Get-PSDrive -Name C).Free
+          if($free -lt (3*$layerBytes+2GB)){throw 'Insufficient space for bounded download'}
+          $ref='mcr.microsoft.com/windows/servercore@'+$manifest.digest
+          [ordered]@{hostActivated=$true;hostEditionDatacenter=$true;imageDigest=$manifest.digest;compressedLayerBytes=$layerBytes;license='Microsoft Windows Container Base Image supplemental license';nestedSupport='not yet verified'}|ConvertTo-Json -Compress
+          Docker-Checked @('pull','--platform','windows/amd64',$ref)|Out-Null
+          $image=(Docker-Checked @('image','inspect',$ref)|ConvertFrom-Json)[0]
+          if($image.Id -cne $manifest.doc.config.digest -or $image.Os -ne 'windows' -or $image.Architecture -ne 'amd64' -or $image.OsVersion -notmatch '^10\.0\.26100\.' -or $image.RepoDigests -notcontains $ref){throw 'Image identity verification failed'}
+          $probe=@'
+          $ErrorActionPreference='Stop'
+          function Test-Loop([string]$ip) {
+              $address=[System.Net.IPAddress]::Parse($ip)
+              $payload=[byte[]](17,42,99)
+              $listener=[System.Net.Sockets.TcpListener]::new($address,0)
+              $client=$null;$peer=$null
+              try {
+                  $listener.Start()
+                  $client=[System.Net.Sockets.TcpClient]::new($address.AddressFamily)
+                  $task=$client.ConnectAsync($address,([System.Net.IPEndPoint]$listener.LocalEndpoint).Port)
+                  if(-not $task.Wait(2000)){throw 'TCP loopback connect timed out'}
+                  $task.GetAwaiter().GetResult()
+                  $accept=$listener.AcceptTcpClientAsync()
+                  if(-not $accept.Wait(2000)){throw 'TCP loopback accept timed out'}
+                  $peer=$accept.Result
+                  $peer.ReceiveTimeout=2000
+                  $client.GetStream().Write($payload,0,$payload.Length)
+                  $buf=New-Object byte[] 3
+                  $n=0
+                  while($n -lt 3){$read=$peer.GetStream().Read($buf,$n,3-$n);if($read -le 0){throw 'TCP EOF'};$n+=$read}
+                  if([Convert]::ToBase64String($buf) -ne [Convert]::ToBase64String($payload)){throw 'TCP marker mismatch'}
+              } finally {if($peer){$peer.Dispose()};if($client){$client.Dispose()};$listener.Stop()}
+              $udp=[System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new($address,0))
+              $sender=[System.Net.Sockets.UdpClient]::new($address.AddressFamily)
+              try{
+                  $udp.Client.ReceiveTimeout=2000
+                  $dest=[System.Net.IPEndPoint]$udp.Client.LocalEndPoint
+                  if($sender.Send($payload,$payload.Length,$dest) -ne $payload.Length){throw 'UDP send mismatch'}
+                  $remote=[System.Net.IPEndPoint]::new($address,0)
+                  $bytes=$udp.Receive([ref]$remote)
+                  if([Convert]::ToBase64String($bytes) -ne [Convert]::ToBase64String($payload) -or -not [Net.IPAddress]::IsLoopback($remote.Address)){throw 'UDP marker mismatch'}
+              }finally{$sender.Dispose();$udp.Dispose()}
+              return $true
+          }
+          $addresses=@(Get-NetIPAddress -ErrorAction Stop | Where-Object {
+              $a=[Net.IPAddress]::Parse($_.IPAddress)
+              -not [Net.IPAddress]::IsLoopback($a) -and -not $a.Equals([Net.IPAddress]::Any) -and -not $a.Equals([Net.IPAddress]::IPv6Any)
+          })
+          $defaults=@(Get-NetRoute -ErrorAction Stop | Where-Object {$_.DestinationPrefix -in @('0.0.0.0/0','::/0')})
+          $dns=@(Get-DnsClientServerAddress -ErrorAction Stop | ForEach-Object {$_.ServerAddresses} | Where-Object {$_ -and -not [Net.IPAddress]::IsLoopback([Net.IPAddress]::Parse($_))})
+          if($addresses.Count -ne 0 -or $defaults.Count -ne 0 -or $dns.Count -ne 0){throw 'Network-none topology not proven'}
+          $v4=Test-Loop '127.0.0.1'
+          $v6=Test-Loop '::1'
+          [ordered]@{ipv4TcpUdpLoopback=$v4;ipv6TcpUdpLoopback=$v6;nonLoopbackAddressCount=$addresses.Count;defaultRouteCount=$defaults.Count;nonLoopbackDnsCount=$dns.Count;thirdPartyPackagesLoaded=$false}|ConvertTo-Json -Compress
+          
+          '@
+          $enc=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
+          $name='public-loopback-'+[Guid]::NewGuid().ToString('N')
+          $id=$null
+          function Verify-Container([object]$x){
+              if($x.Name -ne ('/'+$name) -or $x.HostConfig.Isolation -ne 'hyperv' -or $x.HostConfig.NetworkMode -ne 'none' -or $x.Config.User -ne 'ContainerUser' -or $x.Mounts.Count -ne 0 -or $x.HostConfig.Binds -or $x.HostConfig.PortBindings -or $x.HostConfig.Privileged -or $x.HostConfig.PublishAllPorts){throw 'Container boundary configuration mismatch'}
+              if($x.Config.Env | Where-Object {$_ -match '^(GITHUB_|ACTIONS_|RUNNER_|.*TOKEN=|.*PASSWORD=|.*SECRET=)'}){throw 'Unexpected credential-bearing environment'}
+              if($x.NetworkSettings.Networks){
+                  foreach($p in $x.NetworkSettings.Networks.PSObject.Properties){
+                      if($p.Name -ne 'none' -or $p.Value.IPAddress -or $p.Value.GlobalIPv6Address -or $p.Value.Gateway -or $p.Value.IPv6Gateway -or $p.Value.EndpointID){throw 'Unexpected attached network endpoint'}
+                  }
+              }
+          }
+          try {
+              $raw=Docker-Checked @('create','--pull','never','--isolation','hyperv','--network','none','--user','ContainerUser','--name',$name,'--entrypoint','powershell.exe',$ref,'-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$enc)
+              $id=(@($raw)|Select-Object -Last 1).Trim()
+              if($id -notmatch '^[0-9a-f]{64}$'){throw 'Invalid owned container ID'}
+              $before=(Docker-Checked @('container','inspect',$id)|ConvertFrom-Json)[0]
+              Verify-Container $before
+              $output=Docker-Checked @('start','-a',$id)
+              $result=(@($output)|Select-Object -Last 1)|ConvertFrom-Json
+              if($result.ipv4TcpUdpLoopback -ne $true -or $result.ipv6TcpUdpLoopback -ne $true -or $result.nonLoopbackAddressCount -ne 0 -or $result.defaultRouteCount -ne 0 -or $result.nonLoopbackDnsCount -ne 0 -or $result.thirdPartyPackagesLoaded -ne $false){throw 'Synthetic result mismatch'}
+              $after=(Docker-Checked @('container','inspect',$id)|ConvertFrom-Json)[0]
+              Verify-Container $after
+              if($after.State.Running -or $after.State.ExitCode -ne 0){throw 'Container not cleanly terminated'}
+              [ordered]@{isolation='hyperv';networkMode='none';noMounts=$true;noEndpoints=$true;syntheticResult=$result;thirdPartyPackagesLoaded=$false;runtimeAdmitted=$false}|ConvertTo-Json -Compress -Depth 4
+          } finally {
+              if($id -and $id -match '^[0-9a-f]{64}$'){
+                  Docker-Checked @('container','rm','-f',$id)|Out-Null
+                  $remaining=Docker-Checked @('container','ls','-a','--no-trunc','--filter',('id='+$id),'--format','{{.ID}}')
+                  if($remaining){throw 'Owned container cleanup not verified'}
+                  Write-Output 'Owned synthetic container removed; image retained only in disposable runner.'
+              }
+          }
+          Write-Output 'PRELIMINARY SYNTHETIC ISOLATION OBSERVED; not a package import or Harness admission.'
