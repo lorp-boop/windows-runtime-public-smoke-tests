@@ -1,0 +1,78 @@
+name: Public synthetic two-phase Windows network admission
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/windows-public-network-admission.yml'
+permissions: {}
+concurrency:
+  group: public-windows-network-admission
+  cancel-in-progress: false
+jobs:
+  synthetic:
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo synthetic two-phase network admission once'
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - name: Fetch the public synthetic controller
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          submodules: false
+          fetch-depth: 1
+      - name: Exercise only the passive holder and gated synthetic receipt
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          & ./lab/network-admission/host.ps1
+      - name: Independently verify removal of the exact owned container
+        if: always()
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage=Join-Path $env:RUNNER_TEMP 'public-net-admission-v1'
+          if (-not (Test-Path -LiteralPath $stage)) { return }
+          if ((Get-Item -LiteralPath $stage -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Unexpected receipt directory'
+          }
+          $owner=$env:GITHUB_RUN_ID+'-'+$env:GITHUB_RUN_ATTEMPT
+          if ($owner -cnotmatch '^[0-9]+-1$') { throw 'Unexpected cleanup owner' }
+          $config=Join-Path $env:RUNNER_TEMP ('net-cleanup-'+[Guid]::NewGuid().ToString('N'))
+          $null=New-Item -ItemType Directory -Path $config
+          $docker=(Get-Command docker.exe -ErrorAction Stop).Source
+          $settings=@('--config',$config,'--host','npipe:////./pipe/docker_engine')
+          $label='org.deepseek-public-lab.netrun='+$owner
+          $idPath=Join-Path $stage 'id.txt'
+          $id=''
+          if (Test-Path -LiteralPath $idPath) {
+            $file=Get-Item -LiteralPath $idPath -Force
+            if ($file.Length -ne 64 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw 'Invalid owned ID receipt'
+            }
+            $id=(Get-Content -Raw -LiteralPath $idPath).Trim()
+            if ($id -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid owned ID' }
+          }
+          $owned=@(& $docker @settings container ls -a --no-trunc --filter ('label='+$label) --format '{{.ID}}')
+          if ($LASTEXITCODE -ne 0 -or $owned.Count -gt 1) { throw 'Cleanup ownership unknown' }
+          if ($owned.Count -eq 1) {
+            if ($id -and $id -cne $owned[0]) { throw 'Cleanup identity mismatch' }
+            $id=$owned[0]
+            if ($id -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid cleanup ID' }
+            $raw=& $docker @settings container inspect $id
+            if ($LASTEXITCODE -ne 0) { throw 'Cleanup inspect failed' }
+            $x=@($raw|ConvertFrom-Json)
+            if ($x.Count -ne 1 -or $x[0].Id -cne $id -or
+                $x[0].Name -cnotmatch '^/public-net-admission-[a-f0-9]{32}$' -or
+                $x[0].Config.Labels.'org.deepseek-public-lab.netrun' -cne $owner) { throw 'Cleanup ownership mismatch' }
+            & $docker @settings container rm -f $id | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Cleanup failed' }
+          }
+          if ($id) {
+            $exact=@(& $docker @settings container ls -a --no-trunc --filter ('id='+$id) --format '{{.ID}}')
+            if ($LASTEXITCODE -ne 0 -or $exact.Count -ne 0) { throw 'Owned ID cleanup unverified' }
+          }
+          $left=@(& $docker @settings container ls -a --no-trunc --filter ('label='+$label) --format '{{.ID}}')
+          if ($LASTEXITCODE -ne 0 -or $left.Count -ne 0) { throw 'Independent cleanup unverified' }
+          Write-Host 'PUBLIC_NET_CLEANUP_INDEPENDENT_V1:VERIFIED'
