@@ -1,0 +1,50 @@
+name: Public Windows isolated-test capability inventory
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-loopback-capability-inventory.yml'
+permissions: {}
+jobs:
+  inventory:
+    runs-on: windows-2025
+    timeout-minutes: 3
+    steps:
+      - name: Inventory prerequisites without changing the runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Wrong runner class' }
+          function Count-NonLoopback([string] $Family) {
+            $n=0
+            foreach($e in Get-NetIPAddress -AddressFamily $Family -AddressState Preferred) {
+              $a=[Net.IPAddress]::Parse($e.IPAddress)
+              if(-not [Net.IPAddress]::IsLoopback($a) -and -not $a.Equals([Net.IPAddress]::Any) -and -not $a.Equals([Net.IPAddress]::IPv6Any) -and -not $a.IsIPv6Multicast -and -not $a.IsIPv4MappedToIPv6){$n++}
+            }
+            return $n
+          }
+          $profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore)
+          $features=@{}
+          foreach($name in @('Hyper-V','Containers')) {
+            try { $item=Get-WindowsFeature -Name $name -ErrorAction Stop; $features[$name]=[string]$item.InstallState }
+            catch { $features[$name]='UNKNOWN' }
+          }
+          $checkNet=Join-Path $env:SystemRoot 'System32/CheckNetIsolation.exe'
+          $signed=(Test-Path -LiteralPath $checkNet) -and ((Get-AuthenticodeSignature -LiteralPath $checkNet).Status -eq 'Valid')
+          $docker=Get-Command docker.exe -ErrorAction SilentlyContinue
+          $svc=Get-Service -Name docker -ErrorAction SilentlyContinue
+          [ordered]@{
+            ipv4NonLoopbackCount=(Count-NonLoopback 'IPv4')
+            ipv6NonLoopbackCount=(Count-NonLoopback 'IPv6')
+            firewallAllProfilesEnabled=($profiles.Count -eq 3 -and @($profiles|Where-Object{-not $_.Enabled}).Count -eq 0)
+            filteringEngineRunning=((Get-Service BFE).Status -eq 'Running')
+            firewallServiceRunning=((Get-Service MpsSvc).Status -eq 'Running')
+            checkNetIsolationValidSignature=$signed
+            hyperVFeature=$features['Hyper-V']
+            containersFeature=$features['Containers']
+            dockerExecutablePresent=($null -ne $docker)
+            dockerServiceRunning=($null -ne $svc -and $svc.Status -eq 'Running')
+            configurationChanged=$false
+            liveBoundaryAttested=$false
+          } | ConvertTo-Json -Compress
+          Write-Output 'INVENTORY ONLY; no probe, package import, network change or runtime admission.'
