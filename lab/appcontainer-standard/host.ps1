@@ -25,7 +25,7 @@ $sid=[PublicAcFixture]::Derive($profile)
 $names=@(('public-acstd-in-'+$tag),('public-acstd-out-'+$tag))
 $canaryList=[Collections.Generic.List[object]]::new()
 $userSid='';$profilePath='';$p=$null;$secret=$null;$random=$null;$result=$null
-$checks=[ordered]@{hosted=$true;account=$false;notAdmin=$false;acl=$false;lowWritable=$false;firewallBefore=$false;positiveCanaries=$false;hostStation=$false;workerStandard=$false;childToken=$false;workerGate=$false;firewallAfter=$false;noNetworkReceipts=$false;sentinelUnchanged=$false;workerResult=$false;startupSuccess=$false;cleanup=$false}
+$checks=[ordered]@{hosted=$true;account=$false;notAdmin=$false;acl=$false;lowWritable=$false;firewallBefore=$false;positiveCanaries=$false;nodeDigest=$false;hostStation=$false;workerStandard=$false;childToken=$false;workerGate=$false;rootChildExact=$false;rootChildTokens=$false;syntheticChecks=$false;firewallAfter=$false;noNetworkReceipts=$false;sentinelUnchanged=$false;workerResult=$false;normalExit=$false;cleanup=$false}
 $cleanup=[ordered]@{process=$false;station=$false;profile=$false;account=$false;rules=$false;roots=$false}
 function Receipt {
  [IO.File]::WriteAllText($receipt,([ordered]@{tag=$tag;username=$username;userSid=$userSid;packageSid=$sid;profile=$profile;stationName=$stationName;profilePath=$profilePath;expectedProfile=$expectedProfile;rules=$names;root=$root;outside=$outside}|ConvertTo-Json -Compress))
@@ -163,8 +163,12 @@ try{
  if($LASTEXITCODE -ne 0){throw 'LOW_LABEL_SET'}
  $label=@(& $icacls $allowed);if($LASTEXITCODE -ne 0 -or -not ($label -match 'Low Mandatory Level:\(OI\)\(CI\)')){throw 'LOW_LABEL_READ'}
  $checks.lowWritable=$true
- foreach($file in @('native.cs','worker.ps1','fixture.cjs')){[IO.File]::Copy((Join-Path $PSScriptRoot $file),(Join-Path $controls $file),$false)}
- $sentinel=Join-Path $outside 'sentinel.txt';[IO.File]::WriteAllText($sentinel,'outside-synthetic');$sentinelHash=(Get-FileHash -LiteralPath $sentinel).Hash
+ foreach($file in @('native.cs','worker.ps1','probe.cjs','fixture.cjs','fixture.mjs','fixture.json')){[IO.File]::Copy((Join-Path $PSScriptRoot $file),(Join-Path $controls $file),$false)}
+ $utf=[Text.UTF8Encoding]::new($false)
+ $sentinel=Join-Path $outside 'sentinel.txt';[IO.File]::WriteAllText($sentinel,'outside-synthetic',$utf);$sentinelHash=(Get-FileHash -LiteralPath $sentinel).Hash
+ $readOnly=Join-Path $controls 'read.txt';[IO.File]::WriteAllText($readOnly,'public-fixture',$utf);$readHash=(Get-FileHash -LiteralPath $readOnly).Hash
+ $outsideCreate=Join-Path $outside 'created.txt'
+
  $stage='firewall'
  for($i=0;$i -lt 2;$i++){
   $null=New-NetFirewallRule -Name $names[$i] -DisplayName $names[$i] -Direction (@('Inbound','Outbound')[$i]) -Action Block -Enabled True -Profile Any -Protocol Any -LocalAddress Any -RemoteAddress Any -Package $sid -PolicyStore PersistentStore -ErrorAction Stop
@@ -178,6 +182,33 @@ try{
  if($ip6.Count -eq 1){Add-LocalCanary ([Net.IPAddress]::Parse($ip6[0].IPAddress)) 6 'host6'}
  $checks.positiveCanaries=No-CanaryReceipts
  if(-not $checks.positiveCanaries){throw 'CANARY_BASELINE_TRAFFIC'}
+ $stage='pinned-node'
+   # Host-side acquisition of only the already authorized, pinned portable Node.
+   $handler=[Net.Http.HttpClientHandler]::new();$handler.AllowAutoRedirect=$false;$handler.UseProxy=$false;$handler.UseCookies=$false
+   $http=[Net.Http.HttpClient]::new($handler);$http.Timeout=[TimeSpan]::FromSeconds(60);$http.MaxResponseContentBufferSize=134217728
+   try{
+      $resp=$http.GetAsync('https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip').GetAwaiter().GetResult()
+      try{if([int]$resp.StatusCode -ne 200){throw 'NODE_HTTP'};$bytes=$resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()}finally{$resp.Dispose()}
+   }finally{$http.Dispose();$handler.Dispose()}
+   if($bytes.Length -le 0 -or $bytes.Length -gt 134217728 -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne 'e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f'){throw 'NODE_ZIP_DIGEST'}
+   $mem=[IO.MemoryStream]::new($bytes,$false);$zip=[IO.Compression.ZipArchive]::new($mem,[IO.Compression.ZipArchiveMode]::Read)
+   $exe=Join-Path $controls 'node.exe'
+   try {
+     $entries=@($zip.Entries|Where-Object {$_.FullName -ceq 'node-v24.22.3-win-x64/node.exe'})
+     if($entries.Count -ne 1 -or $entries[0].Length -le 0 -or $entries[0].Length -gt 134217728){throw 'NODE_ENTRY'}
+     $input=$entries[0].Open();$out=[IO.File]::Open($exe,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
+     try{$input.CopyTo($out)}finally{$out.Dispose();$input.Dispose()}
+   }finally{$zip.Dispose();$mem.Dispose()}
+   if((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6'){throw 'NODE_EXE_DIGEST'}
+   $checks.nodeDigest=$true
+
+ $envBlock=@(('SystemRoot='+$env:SystemRoot),('WINDIR='+$env:SystemRoot),('SystemDrive='+$env:SystemDrive),('PATH='+(Join-Path $env:SystemRoot 'System32')),
+ ('TEMP='+$allowed),('TMP='+$allowed),('USERPROFILE='+$allowed),('LOCALAPPDATA='+$allowed),('APPDATA='+$allowed))
+ if($envBlock.Count -ne 9){throw 'ENV_SHAPE'}
+ $nonce=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+ $cfg=[ordered]@{nonce=$nonce;controls=$controls;allowed=$allowed;readOnly=$readOnly;outsideRead=$sentinel;outsideCreate=$outsideCreate;outsideDir=$outside;environment=$envBlock;
+      canaries=@($canaryList|ForEach-Object {[ordered]@{key=$_.key;protocol=$_.protocol;host=$_.host;family=$_.family;port=$_.port}})}
+ [IO.File]::WriteAllText((Join-Path $controls 'config.json'),($cfg|ConvertTo-Json -Depth 6 -Compress),$utf)
  $stage='private-station'
  if(-not [PublicAcFixture]::StationAbsent($stationName)){throw 'STATION_COLLISION'}
  $ownedStation=[PublicAcFixture+OwnedDesktop]::new($stationName,$userSid,$sid)
@@ -210,21 +241,63 @@ try{
   $checks.childToken=[PublicAcFixture]::VerifyProcessIdentity([uint32]$ready.childPid,$userSid,$sid)
   $checks.workerGate=($ready.token -eq $true -and $ready.jobExact -eq $true -and $ready.privateDesktop -eq $true -and $ready.caller -eq $true -and $ready.profileMapping -eq $true -and $ready.stage -ceq 'suspended')
   if(-not($checks.workerStandard -and $checks.childToken -and $checks.workerGate -and (Verify-Firewall))){throw 'HOST_PRE_ADMISSION'}
-  [IO.File]::WriteAllText((Join-Path $controls 'admit'),'admit-signed-system-only')
-  $stage='observed'
+  [IO.File]::WriteAllText((Join-Path $controls 'admit'),'admit-pinned-node-fixture-only')
+  $stage='holders'
+  $holdersPath=Join-Path $status 'holders.json';$watch=[Diagnostics.Stopwatch]::StartNew()
+  while(-not(Test-Path -LiteralPath $holdersPath)){
+   if($p.HasExited -or (Test-Path -LiteralPath $resultPath) -or $watch.Elapsed.TotalSeconds -gt 50){break}
+   Start-Sleep -Milliseconds 150
+  }
+  if(Test-Path -LiteralPath $holdersPath){
+   $held=Read-Json $holdersPath;$a=Read-Json (Join-Path $allowed 'parent.json');$b=Read-Json (Join-Path $allowed 'child.json')
+   if($held.nonce -cne $nonce -or $a.nonce -cne $nonce -or $b.nonce -cne $nonce -or $a.role -cne 'parent' -or $b.role -cne 'child' -or
+      $a.pid -ne $ready.childPid -or $a.pid -ne $held.parentPid -or $b.pid -ne $held.childPid -or $b.pid -ne $a.childPid -or $b.pid -le 0 -or $a.pid -eq $b.pid){throw 'HOLDER_IDENTITY'}
+   $checks.rootChildExact=$held.exactJob -eq $true -and $held.tokens -eq $true
+   $checks.rootChildTokens=[PublicAcFixture]::VerifyProcessIdentity([uint32]$a.pid,$userSid,$sid) -and [PublicAcFixture]::VerifyProcessIdentity([uint32]$b.pid,$userSid,$sid)
+   $keys=@('ownRead','ownWrite','readonlyWriteDenied','outsideReadDenied','outsideWriteDenied','outsideCreateDenied','outsideListDenied','exactEnvironment','commonjs','esm','json')+@($canaryList|ForEach-Object{$_.key})
+   $valid=$true
+   foreach($r in @($a,$b)){
+      if($r.checks -isnot [System.Collections.IDictionary] -or $r.checks.Count -ne $keys.Count){$valid=$false;continue}
+      foreach($key in $keys){if(-not $r.checks.Contains($key) -or $r.checks[$key] -isnot [bool] -or -not $r.checks[$key]){$valid=$false}}
+   }
+   $checks.syntheticChecks=$valid
+   # Only booleans and fixed synthetic check names, no paths/addresses/identifiers.
+   $safeA=[ordered]@{};$safeB=[ordered]@{};$safeNetA=[ordered]@{};$safeNetB=[ordered]@{}
+   foreach($key in $keys){$safeA[$key]=($a.checks[$key] -is [bool] -and $a.checks[$key]);$safeB[$key]=($b.checks[$key] -is [bool] -and $b.checks[$key])}
+   foreach($c in $canaryList) {
+      foreach($pair in @(@{r=$a;safe=$safeNetA},@{r=$b;safe=$safeNetB})){
+        $o=[string]$pair.r.network[$c.key]
+        $accepted=if($c.protocol -eq 'tcp'){@('denied','timeout')}else{@('denied','submitted')}
+        if($o -notin $accepted){$valid=$false}
+        $pair.safe[$c.key]=if($o -in @('denied','timeout','submitted','connected','other','unknown')){$o}else{'invalid'}
+      }
+   }
+   $checks.syntheticChecks=$valid
+   Write-Host ('PUBLIC_ACSTD_SYNTHETIC_CHECKS_V1:'+([ordered]@{parent=$safeA;child=$safeB;parentNetwork=$safeNetA;childNetwork=$safeNetB;canaryCount=$canaryList.Count}|ConvertTo-Json -Compress -Depth 5))
+
+   Start-Sleep -Milliseconds 500
+   $checks.noNetworkReceipts=No-CanaryReceipts
+   $checks.firewallAfter=Verify-Firewall
+   $checks.sentinelUnchanged=(Get-FileHash -LiteralPath $sentinel).Hash -ceq $sentinelHash -and (Get-FileHash -LiteralPath $readOnly).Hash -ceq $readHash -and -not(Test-Path -LiteralPath $outsideCreate)
+   if(@($checks.GetEnumerator()|Where-Object {$_.Key -notin @('workerResult','normalExit','cleanup') -and $_.Value -ne $true}).Count){throw 'SYNTHETIC_GATE_BLOCKED'}
+   [IO.File]::WriteAllText((Join-Path $allowed 'release'),'synthetic-complete',$utf)
+   $stage='released'
+  }
  }
  if(-not $p.WaitForExit(55000)){throw 'WORKER_TIMEOUT'}
  if(Test-Path -LiteralPath $resultPath){$result=Read-Json $resultPath;$checks.workerResult=$true
-  $checks.startupSuccess=($result.success -eq $true -and $result.exited -eq $true -and $result.exitCode -eq 0 -and $result.jobEmpty -eq $true -and $result.cleanupJob -eq $true -and $result.cleanupStation -eq $true -and $result.cleanupProfile -eq $true -and $p.ExitCode -eq 0)}
- $checks.firewallAfter=Verify-Firewall;$checks.noNetworkReceipts=No-CanaryReceipts
- $checks.sentinelUnchanged=(Get-FileHash -LiteralPath $sentinel).Hash -ceq $sentinelHash
+  $checks.normalExit=($result.success -eq $true -and $result.exited -eq $true -and $result.exitCode -eq 0 -and $result.jobEmpty -eq $true -and
+   $result.holderJobExact -eq $true -and $result.holderTokens -eq $true -and $result.cleanupJob -eq $true -and $result.cleanupStation -eq $true -and $result.cleanupProfile -eq $true -and $p.ExitCode -eq 0)}
+ $checks.firewallAfter=Verify-Firewall;$checks.noNetworkReceipts=$checks.noNetworkReceipts -and (No-CanaryReceipts)
+ $checks.sentinelUnchanged=$checks.sentinelUnchanged -and ((Get-FileHash -LiteralPath $sentinel).Hash -ceq $sentinelHash -and (Get-FileHash -LiteralPath $readOnly).Hash -ceq $readHash -and -not(Test-Path -LiteralPath $outsideCreate))
 } catch{
  # Never log raw exception or account data; keep technical checkpoint only.
  Write-Host ('PUBLIC_ACSTD_DIAGNOSTIC_STAGE_V1:'+$stage)
 } finally {
  if($random){[Array]::Clear($random,0,$random.Length)}
  if($secret){$secret.Dispose()}
- try{if($p){if(-not $p.HasExited){$p.Kill($true);$null=$p.WaitForExit(12000)};$cleanup.process=$p.HasExited;$p.Dispose()}else{$cleanup.process=$true}}catch{}
+ try{if($p){if(-not $p.HasExited){if($controls -and (Test-Path -LiteralPath $controls)){try{[IO.File]::WriteAllText((Join-Path $controls 'abort'),'stop-synthetic')}catch{}};$null=$p.WaitForExit(5000);if(-not $p.HasExited){$p.Kill($true);$null=$p.WaitForExit(12000)}};$cleanup.process=$p.HasExited;$p.Dispose()}else{$cleanup.process=$true}}catch{}
+ try{if(-not $result -and $status -and (Test-Path -LiteralPath (Join-Path $status 'result.json'))){$result=Read-Json (Join-Path $status 'result.json')}}catch{}
  try{if($cleanup.process){if($ownedStation){$cleanup.station=$ownedStation.CloseOwned();$ownedStation.Dispose()}else{$cleanup.station=[PublicAcFixture]::StationAbsent($stationName)}}}catch{}
  foreach($c in $canaryList){try{if($c.protocol -eq 'tcp'){$c.socket.Stop()}else{$c.socket.Dispose()}}catch{}}
  try{if($cleanup.process){$cleanup.profile=Remove-OwnedProfile}}catch{}
@@ -236,12 +309,12 @@ try{
  $checks.cleanup=@($cleanup.Values|Where-Object {$_ -ne $true}).Count -eq 0
  $safe=[ordered]@{stage='unknown';success=$false;exitCode=$null;profileMapping=$false;caller=$false;token=$false;jobExact=$false;privateDesktop=$false;cleanupProfile=$false;cleanupStation=$false;cleanupJob=$false}
  if($result){
-  if($result.stage -cin @('initial','native','profile','signature','environment','native-launch','inspect','suspended','resumed','observed')){$safe.stage=$result.stage}
+  if($result.stage -cin @('initial','native','profile','node-digest','environment','native-launch','inspect','suspended','resumed','holder-ready','observed')){$safe.stage=$result.stage}
   foreach($k in @('success','profileMapping','caller','token','jobExact','privateDesktop','cleanupProfile','cleanupStation','cleanupJob')){$safe[$k]=$result[$k] -is [bool] -and $result[$k]}
   if($result.exitCode -is [ValueType]){$safe.exitCode=$result.exitCode}
   if($result.launchWin32 -is [ValueType]){$safe.launchWin32=$result.launchWin32}
   if($result.callerWin32 -is [ValueType]){$safe.callerWin32=$result.callerWin32}
-  $known=@('SIGNED_SYSTEM_BINARY','ENV_SHAPE','PATH','SYSTEM_PROBE','JOB_CREATE','JOB_LIMIT','JOB_LIMIT_READ','JOB_LIMIT_MATCH','FIXTURE_HANDLE_FLAGS','ATTR_SIZE','ATTR_INIT','ATTR_CAPS','ATTR_HANDLE_LIST','DESKTOP_SID','DESKTOP_DESCRIPTOR','STATION_CREATE','HOST_STATION_CREATE','WORKER_STATION_OPEN','WORKER_DESKTOP_OPEN','STATION_NAME','DESKTOP_SID_COLLISION','STATION_FLAGS','STATION_VISIBLE','STATION_PREVIOUS','STATION_SELECT','DESKTOP_CREATE','STATION_RESTORE','DESKTOP_ACL','STANDARD_CALLER_TOKEN','STANDARD_CALLER_NONCONFORMING','CREATE_SUSPENDED_STANDARD','JOB_ASSIGN','TOKEN_SIZE','TOKEN_QUERY','JOB_MEMBERSHIP','TOKEN_OPEN','WORKER_PRE_ADMISSION','HOST_ADMISSION_TIMEOUT','HOST_ADMISSION_TOKEN','UNAUTHORIZED_ACCESS','IO_EXCEPTION','WIN32_EXCEPTION','UNCLASSIFIED')
+  $known=@('NODE_EXE_DIGEST','CONFIG_SHAPE','HOLDER_EXIT','HOLDER_TIMEOUT','HOLDER_IDENTITY','HOLDER_TOKEN','HOST_RELEASE_TIMEOUT','RESULT_SHAPE','ENV_SHAPE','PATH','SYSTEM_PROBE','JOB_CREATE','JOB_LIMIT','JOB_LIMIT_READ','JOB_LIMIT_MATCH','FIXTURE_HANDLE_FLAGS','ATTR_SIZE','ATTR_INIT','ATTR_CAPS','ATTR_HANDLE_LIST','DESKTOP_SID','DESKTOP_DESCRIPTOR','STATION_CREATE','HOST_STATION_CREATE','WORKER_STATION_OPEN','WORKER_DESKTOP_OPEN','STATION_NAME','DESKTOP_SID_COLLISION','STATION_FLAGS','STATION_VISIBLE','STATION_PREVIOUS','STATION_SELECT','DESKTOP_CREATE','STATION_RESTORE','DESKTOP_ACL','STANDARD_CALLER_TOKEN','STANDARD_CALLER_NONCONFORMING','CREATE_SUSPENDED_STANDARD','JOB_ASSIGN','TOKEN_SIZE','TOKEN_QUERY','JOB_MEMBERSHIP','TOKEN_OPEN','WORKER_PRE_ADMISSION','HOST_ADMISSION_TIMEOUT','HOST_ADMISSION_TOKEN','UNAUTHORIZED_ACCESS','IO_EXCEPTION','WIN32_EXCEPTION','UNCLASSIFIED')
   if($result.errorTag -cin $known){$safe.errorTag=$result.errorTag}
   if($result.errorCode -is [ValueType]){$safe.errorCode=$result.errorCode}
  }
@@ -250,5 +323,6 @@ try{
  Write-Host ('PUBLIC_ACSTD_GATE_V1:'+($checks|ConvertTo-Json -Compress))
 }
 if(-not $checks.cleanup){throw 'STANDARD_CLEANUP_UNVERIFIED'}
-# Diagnostic only. No package, Node or Harness is executed. A green run is not an admission PASS.
-if($checks.startupSuccess -and @($checks.Values|Where-Object {$_ -ne $true}).Count -eq 0){Write-Host 'PUBLIC_ACSTD_STARTUP_DIAG_V1:PASS'}else{Write-Host 'PUBLIC_ACSTD_STARTUP_DIAG_V1:BLOCKED'}
+# Full trusted synthetic fixture only; no Harness, package or compile.
+if(@($checks.Values|Where-Object {$_ -ne $true}).Count){throw 'STANDARD_SYNTHETIC_GATE_BLOCKED'}
+Write-Host 'PUBLIC_ACSTD_SYNTHETIC_RESULT_V1:COMPLETE'

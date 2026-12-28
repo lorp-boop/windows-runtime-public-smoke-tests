@@ -12,7 +12,10 @@ $controls=Join-Path $Root 'controls';$allowed=Join-Path $Root 'allowed';$status=
 $native=$null;$folder='';$mapping='HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\'+$PackageSid
 $out=[ordered]@{success=$false;profile=$false;workerStandard=$true;profileMapping=$false;privateDesktop=$false;jobExact=$false;token=$false;caller=$false;exitCode=$null;exited=$false;jobEmpty=$false;cleanupProfile=$false;cleanupStation=$false;cleanupJob=$false;stage='initial'}
 function Save-Json([string]$path,$data){
- [IO.File]::WriteAllText($path,($data|ConvertTo-Json -Compress -Depth 4),[Text.UTF8Encoding]::new($false))
+ $tmp=$path+'.tmp'
+ if((Test-Path -LiteralPath $path) -or (Test-Path -LiteralPath $tmp)){throw 'STATUS_COLLISION'}
+ [IO.File]::WriteAllText($tmp,($data|ConvertTo-Json -Compress -Depth 4),[Text.UTF8Encoding]::new($false))
+ [IO.File]::Move($tmp,$path)
 }
 try{
  $out.stage='native'
@@ -23,15 +26,17 @@ try{
  if($native.Sid -cne $PackageSid){throw 'PROFILE_SID'}
  $folder=$native.ProfileFolder();$out.profile=$true;$out.profileMapping=Test-Path -LiteralPath $mapping
  if(-not $out.profileMapping){throw 'PROFILE_MAPPING'}
- $out.stage='signature'
- $exe=Join-Path $env:SystemRoot 'System32\cmd.exe'
- if((Get-AuthenticodeSignature -LiteralPath $exe).Status -ne 'Valid'){throw 'SIGNED_SYSTEM_BINARY'}
+ $out.stage='node-digest'
+ $exe=Join-Path $controls 'node.exe';$conf=Join-Path $controls 'config.json'
+ if((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6'){throw 'NODE_EXE_DIGEST'}
+ $config=Get-Content -Raw -LiteralPath $conf|ConvertFrom-Json
+ if($config.nonce -cnotmatch '^[a-f0-9]{64}$' -or $config.controls -cne $controls -or $config.allowed -cne $allowed){throw 'CONFIG_SHAPE'}
  $out.stage='environment'
  $envBlock=@(('SystemRoot='+$env:SystemRoot),('WINDIR='+$env:SystemRoot),('SystemDrive='+$env:SystemDrive),('PATH='+(Join-Path $env:SystemRoot 'System32')),
  ('TEMP='+$allowed),('TMP='+$allowed),('USERPROFILE='+$allowed),('LOCALAPPDATA='+$allowed),('APPDATA='+$allowed))
- if($envBlock.Count -ne 9){throw 'ENV_SHAPE'}
+ if($envBlock.Count -ne 9 -or ($envBlock -join '|') -cne ($config.environment -join '|')){throw 'ENV_SHAPE'}
  $out.stage='native-launch'
- $native.Launch($exe,(Join-Path $controls 'fixture.cjs'),$allowed,[string[]]@(),[string[]]$envBlock,'system',$HostStation,$HostSid)
+ $native.Launch($exe,(Join-Path $controls 'probe.cjs'),$allowed,[string[]]@($conf),[string[]]$envBlock,'normal',$HostStation,$HostSid)
  $out.stage='inspect'
  $out.privateDesktop=$native.PrivateDesktopVerified;$out.caller=$native.RestrictedCallerVerified
  $ids=@($native.JobIds());$out.jobExact=($ids.Count -eq 1 -and $ids[0] -eq $native.Pid)
@@ -41,18 +46,42 @@ try{
  Save-Json (Join-Path $status 'ready.json') ([ordered]@{workerPid=$PID;childPid=$native.Pid;token=$out.token;jobExact=$out.jobExact;privateDesktop=$out.privateDesktop;caller=$out.caller;profileMapping=$out.profileMapping;stage=$out.stage})
  $watch=[Diagnostics.Stopwatch]::StartNew()
  while(-not(Test-Path -LiteralPath (Join-Path $controls 'admit'))){
-   if($watch.Elapsed.TotalSeconds -gt 40){throw 'HOST_ADMISSION_TIMEOUT'};Start-Sleep -Milliseconds 100
+   if((Test-Path -LiteralPath (Join-Path $controls 'abort')) -or $watch.Elapsed.TotalSeconds -gt 40){throw 'HOST_ADMISSION_TIMEOUT'};Start-Sleep -Milliseconds 100
  }
- if((Get-Content -Raw -LiteralPath (Join-Path $controls 'admit')) -cne 'admit-signed-system-only'){throw 'HOST_ADMISSION_TOKEN'}
- $out.stage='resumed';$native.Resume();$out.exited=$native.Wait(10000)
+ if((Get-Content -Raw -LiteralPath (Join-Path $controls 'admit')) -cne 'admit-pinned-node-fixture-only'){throw 'HOST_ADMISSION_TOKEN'}
+ $out.stage='resumed';$native.Resume()
+ $parentResult=Join-Path $allowed 'parent.json';$childResult=Join-Path $allowed 'child.json'
+ $watch=[Diagnostics.Stopwatch]::StartNew()
+ while(-not((Test-Path -LiteralPath $parentResult) -and (Test-Path -LiteralPath $childResult))){
+  if($native.Wait(0)){$out.exited=$true;$out.exitCode=$native.ExitCode();throw 'HOLDER_EXIT'}
+  if((Test-Path -LiteralPath (Join-Path $controls 'abort')) -or $watch.Elapsed.TotalSeconds -gt 45){throw 'HOLDER_TIMEOUT'}
+  Start-Sleep -Milliseconds 150
+ }
+ foreach($path in @($parentResult,$childResult)){$f=Get-Item -LiteralPath $path -Force;if($f.Length -gt 16384 -or $f.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'RESULT_SHAPE'}}
+ $a=Get-Content -Raw -LiteralPath $parentResult|ConvertFrom-Json
+ $b=Get-Content -Raw -LiteralPath $childResult|ConvertFrom-Json
+ if($a.nonce -cne $config.nonce -or $b.nonce -cne $config.nonce -or $a.role -cne 'parent' -or $b.role -cne 'child' -or $a.pid -ne $native.Pid -or $b.pid -ne $a.childPid -or $b.pid -eq $native.Pid -or $b.pid -le 0){throw 'HOLDER_IDENTITY'}
+ $ids=@($native.JobIds()|Sort-Object);$expected=@(@($native.Pid,[uint32]$b.pid)|Sort-Object)
+ $out.holderJobExact=$ids.Count -eq 2 -and ($ids -join ',') -ceq ($expected -join ',')
+ $out.holderTokens=$native.TokenConforms($native.Pid) -and $native.TokenConforms([uint32]$b.pid)
+ if(-not($out.holderJobExact -and $out.holderTokens)){throw 'HOLDER_TOKEN'}
+ $out.stage='holder-ready'
+ Save-Json (Join-Path $status 'holders.json') ([ordered]@{nonce=$config.nonce;parentPid=$native.Pid;childPid=$b.pid;exactJob=$out.holderJobExact;tokens=$out.holderTokens})
+ $watch=[Diagnostics.Stopwatch]::StartNew()
+ while(-not(Test-Path -LiteralPath (Join-Path $allowed 'release'))){
+   if($native.Wait(0)){$out.exited=$true;$out.exitCode=$native.ExitCode();throw 'HOLDER_EXIT'}
+   if((Test-Path -LiteralPath (Join-Path $controls 'abort')) -or $watch.Elapsed.TotalSeconds -gt 30){throw 'HOST_RELEASE_TIMEOUT'}
+   Start-Sleep -Milliseconds 100
+ }
+ $out.exited=$native.Wait(10000)
  if($out.exited){$out.exitCode=$native.ExitCode()}
  $out.jobEmpty=@($native.JobIds()).Count -eq 0
- $out.success=$out.exited -and $out.exitCode -eq 0 -and $out.jobEmpty
+ $out.success=$out.exited -and $out.exitCode -eq 0 -and $out.jobEmpty -and $out.holderJobExact -and $out.holderTokens
  $out.stage='observed'
 } catch {
  # Fixed stage and known numeric error only; never emit paths, credentials, or raw exception messages.
  $out.errorTag='UNCLASSIFIED';$out.errorCode=$null
- $known=@('SIGNED_SYSTEM_BINARY','ENV_SHAPE','PATH','SYSTEM_PROBE','JOB_CREATE','JOB_LIMIT','JOB_LIMIT_READ','JOB_LIMIT_MATCH','FIXTURE_HANDLE_FLAGS','ATTR_SIZE','ATTR_INIT','ATTR_CAPS','ATTR_HANDLE_LIST','DESKTOP_SID','DESKTOP_DESCRIPTOR','STATION_CREATE','HOST_STATION_CREATE','WORKER_STATION_OPEN','WORKER_DESKTOP_OPEN','STATION_NAME','DESKTOP_SID_COLLISION','STATION_FLAGS','STATION_VISIBLE','STATION_PREVIOUS','STATION_SELECT','DESKTOP_CREATE','STATION_RESTORE','DESKTOP_ACL','STANDARD_CALLER_TOKEN','STANDARD_CALLER_NONCONFORMING','CREATE_SUSPENDED_STANDARD','JOB_ASSIGN','TOKEN_SIZE','TOKEN_QUERY','JOB_MEMBERSHIP','TOKEN_OPEN','WORKER_PRE_ADMISSION','HOST_ADMISSION_TIMEOUT','HOST_ADMISSION_TOKEN')
+ $known=@('NODE_EXE_DIGEST','CONFIG_SHAPE','HOLDER_EXIT','HOLDER_TIMEOUT','HOLDER_IDENTITY','HOLDER_TOKEN','HOST_RELEASE_TIMEOUT','RESULT_SHAPE','ENV_SHAPE','PATH','SYSTEM_PROBE','JOB_CREATE','JOB_LIMIT','JOB_LIMIT_READ','JOB_LIMIT_MATCH','FIXTURE_HANDLE_FLAGS','ATTR_SIZE','ATTR_INIT','ATTR_CAPS','ATTR_HANDLE_LIST','DESKTOP_SID','DESKTOP_DESCRIPTOR','STATION_CREATE','HOST_STATION_CREATE','WORKER_STATION_OPEN','WORKER_DESKTOP_OPEN','STATION_NAME','DESKTOP_SID_COLLISION','STATION_FLAGS','STATION_VISIBLE','STATION_PREVIOUS','STATION_SELECT','DESKTOP_CREATE','STATION_RESTORE','DESKTOP_ACL','STANDARD_CALLER_TOKEN','STANDARD_CALLER_NONCONFORMING','CREATE_SUSPENDED_STANDARD','JOB_ASSIGN','TOKEN_SIZE','TOKEN_QUERY','JOB_MEMBERSHIP','TOKEN_OPEN','WORKER_PRE_ADMISSION','HOST_ADMISSION_TIMEOUT','HOST_ADMISSION_TOKEN')
  $ex=$_.Exception
  for($i=0;$i -lt 5 -and $ex;$i++){
    foreach($tag in $known){

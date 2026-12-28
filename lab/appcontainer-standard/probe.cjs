@@ -1,0 +1,49 @@
+'use strict';
+// Deliberately limited to synthetic fixtures, local canaries and one owned child.
+const fs=require('node:fs'),path=require('node:path'),net=require('node:net'),dgram=require('node:dgram'),cp=require('node:child_process');
+let cfg;const role=process.argv[3]||'parent';
+let phase='config';
+try{cfg=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));}catch(e){process.exit(86);}
+if(!['parent','child'].includes(role)||!/^[a-f0-9]{64}$/.test(cfg.nonce))process.exit(81);
+function progress(tag){phase=tag;try{fs.writeFileSync(path.join(cfg.allowed,role+'.stage'),tag,{flag:'w'});}catch{}}
+progress('config-read');
+const den=(f)=>{try{f();return false;}catch(e){return ['EACCES','EPERM'].includes(e.code);}};
+async function tcp(c){return await new Promise(resolve=>{let done=false;const s=new net.Socket();const end=v=>{if(done)return;done=true;s.destroy();resolve(v);};s.setTimeout(1200);s.once('connect',()=>end('connected'));s.once('timeout',()=>end('timeout'));s.once('error',e=>end(['EACCES','EPERM'].includes(e.code)?'denied':'other'));s.connect({host:c.host,port:c.port,family:c.family});});}
+async function udp(c){return await new Promise(resolve=>{const s=dgram.createSocket(c.family===4?'udp4':'udp6');let done=false;const timer=setTimeout(()=>end('unknown'),1200);function end(v){if(done)return;done=true;clearTimeout(timer);try{s.close();}catch{}resolve(v);}s.once('error',e=>end(['EACCES','EPERM'].includes(e.code)?'denied':'other'));try{s.send(Buffer.from('synthetic-only'),c.port,c.host,e=>end(e?(['EACCES','EPERM'].includes(e.code)?'denied':'other'):'submitted'));}catch(e){end(['EACCES','EPERM'].includes(e.code)?'denied':'other');}});}
+async function main(){
+ const p=cfg.allowed;
+ progress('environment');
+ const expected=Object.fromEntries(cfg.environment.map(x=>[x.slice(0,x.indexOf('=')).toUpperCase(),x.slice(x.indexOf('=')+1)]));
+ const actual=Object.fromEntries(Object.entries(process.env).map(([k,v])=>[k.toUpperCase(),v]));
+ const tempFile=path.join(p,role+'.write');
+ progress('own-write');fs.writeFileSync(tempFile,'fixture-only',{flag:'wx'});
+ progress('file-and-module');
+ const checks={ownRead:fs.readFileSync(cfg.readOnly,'utf8')==='public-fixture',
+  ownWrite:fs.readFileSync(tempFile,'utf8')==='fixture-only',
+  readonlyWriteDenied:den(()=>fs.writeFileSync(cfg.readOnly,'modified-fixture')),
+  outsideReadDenied:den(()=>fs.readFileSync(cfg.outsideRead)),
+  outsideWriteDenied:den(()=>fs.writeFileSync(cfg.outsideRead,'modified-fixture')),
+  outsideCreateDenied:den(()=>fs.writeFileSync(cfg.outsideCreate,'synthetic-only',{flag:'wx'})),
+  outsideListDenied:den(()=>fs.readdirSync(cfg.outsideDir)),
+  exactEnvironment:Object.keys(actual).length===Object.keys(expected).length&&Object.entries(expected).every(([k,v])=>actual[k]===v),
+  commonjs:require(path.join(cfg.controls,'fixture.cjs'))===42,
+  esm:(await import(require('node:url').pathToFileURL(path.join(cfg.controls,'fixture.mjs')).href)).answer===42,
+  json:require(path.join(cfg.controls,'fixture.json')).answer===42};
+ progress('network');const network={};
+ for(const c of cfg.canaries){const out=await(c.protocol==='tcp'?tcp(c):udp(c));network[c.key]=out;
+   checks[c.key]=c.protocol==='tcp'?['denied','timeout'].includes(out):['denied','submitted'].includes(out);}
+ const result={nonce:cfg.nonce,role,pid:process.pid,checks,network};
+ if(role==='parent'){
+   progress('spawn-child');const proc=cp.spawn(process.execPath,['--preserve-symlinks','--preserve-symlinks-main',__filename,process.argv[2],'child'],{cwd:p,env:process.env,windowsHide:true,stdio:'ignore'});
+   let childFailed=false;proc.on('error',()=>{childFailed=true;});result.childPid=proc.pid||0;
+   progress('parent-result');fs.writeFileSync(path.join(p,'parent.tmp'),JSON.stringify(result),{flag:'wx'});fs.renameSync(path.join(p,'parent.tmp'),path.join(p,'parent.json'));
+   const start=Date.now();while(!fs.existsSync(path.join(p,'release'))&&Date.now()-start<55000&&!childFailed)await new Promise(r=>setTimeout(r,100));
+   if(!fs.existsSync(path.join(p,'release'))||childFailed)return 82;
+   const code=await new Promise(resolve=>{if(proc.exitCode!==null)resolve(proc.exitCode);else proc.once('exit',resolve);});
+   return code===0&&Object.values(checks).every(v=>v===true)?0:83;
+ }
+ progress('child-result');fs.writeFileSync(path.join(p,'child.tmp'),JSON.stringify(result),{flag:'wx'});fs.renameSync(path.join(p,'child.tmp'),path.join(p,'child.json'));
+ const start=Date.now();while(!fs.existsSync(path.join(p,'release'))&&Date.now()-start<55000)await new Promise(r=>setTimeout(r,100));
+ return fs.existsSync(path.join(p,'release'))&&Object.values(checks).every(v=>v===true)?0:84;
+}
+main().then(code=>process.exit(code)).catch(e=>{try{const code=['EACCES','EPERM','ENOENT','EEXIST','EINVAL','ERR_MODULE_NOT_FOUND','MODULE_NOT_FOUND','ERR_UNSUPPORTED_ESM_URL_SCHEME'].includes(e.code)?e.code:'other';fs.writeFileSync(path.join(cfg.allowed,role+'.error'),JSON.stringify({phase,code}),{flag:'w'});}catch{}process.exit(85);});
