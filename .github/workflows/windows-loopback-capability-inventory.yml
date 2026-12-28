@@ -48,3 +48,15 @@ jobs:
             liveBoundaryAttested=$false
           } | ConvertTo-Json -Compress
           Write-Output 'INVENTORY ONLY; no probe, package import, network change or runtime admission.'
+          $cache=@()
+          $daemon='npipe:////./pipe/docker_engine'
+          if ($null -ne $docker -and $null -ne $svc -and $svc.Status -eq 'Running') {
+            foreach ($ref in @('mcr.microsoft.com/windows/servercore:ltsc2025','mcr.microsoft.com/windows/nanoserver:ltsc2025')) {
+              $data = & $docker.Source --host $daemon image inspect --format '{{json .RepoDigests}}' $ref 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                $digests=@($data | ConvertFrom-Json | Where-Object { $_ -match '^mcr\.microsoft\.com/windows/(servercore|nanoserver)@sha256:[0-9a-f]{64}$' })
+                $cache+=@{ref=$ref;cached=$true;officialRepoDigests=$digests}
+              } else { $cache+=@{ref=$ref;cached=$false;officialRepoDigests=@()} }
+            }
+          }
+          ConvertTo-Json -Compress -Depth 4 -InputObject @{imageCache=$cache;pulled=$false;containerStarted=$false}
