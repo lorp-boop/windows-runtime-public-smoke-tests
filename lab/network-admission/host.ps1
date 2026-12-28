@@ -192,6 +192,19 @@ function Measure-Own([bool]$Physical) {
     if ($Physical) {
         $observation.physical=Read-PhysicalBoundary $id
         if ($observation.physical.status -cne 'observed') {
+            try {
+                # Only known runtime names or generic classifications, never daemon configuration.
+                $runtime=[string]$seen.HostConfig.Runtime
+                $defaultRuntime=[string](Docker-Checked @('info','--format','{{.DefaultRuntime}}'))
+                $known=@('com.docker.hcsshim.v1','io.containerd.runhcs.v1')
+                $runtimes=(Docker-Checked @('info','--format','{{json .Runtimes}}')|ConvertFrom-Json)
+                $runtimeSummary=[ordered]@{
+                    requested=$(if($runtime -cin $known){$runtime}elseif(-not $runtime){'unset'}else{'other'})
+                    default=$(if($defaultRuntime -cin $known){$defaultRuntime}else{'other'})
+                    legacyAvailable=(Has-Property $runtimes $known[0]);runhcsAvailable=(Has-Property $runtimes $known[1])
+                }
+                Write-Host ('PUBLIC_HCS_RUNTIME_V1:'+($runtimeSummary|ConvertTo-Json -Compress))
+            } catch { Write-Host 'PUBLIC_HCS_RUNTIME_V1:unavailable' }
             Write-Host ('PHYSICAL_BOUNDARY:'+ $observation.physical.status + ':' + $observation.physical.reason)
         }
     }
