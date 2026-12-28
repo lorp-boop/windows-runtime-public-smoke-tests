@@ -1,0 +1,135 @@
+name: Public isolated CLI source compile
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/windows-public-cli-source-compile.yml'
+permissions: {}
+concurrency:
+  group: public-windows-cli-source-compile
+  cancel-in-progress: false
+jobs:
+  compile:
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo isolated public CLI source once'
+    permissions:
+      actions: read
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Check out the exact public smoke commit anonymously
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or
+              $env:GITHUB_REPOSITORY -cne 'lorp-boop/windows-runtime-public-smoke-tests' -or
+              $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'Unexpected public checkout context' }
+          $checkout = Join-Path $env:RUNNER_TEMP 'cli-public-checkout'
+          $download = Join-Path $env:RUNNER_TEMP 'cli-public-lock-download'
+          if ((Test-Path -LiteralPath $checkout) -or (Test-Path -LiteralPath $download)) {
+            throw 'Temporary checkout or download path already exists'
+          }
+          $null = New-Item -ItemType Directory -Path $checkout
+          $git = (Get-Command git.exe -ErrorAction Stop).Source
+          foreach ($name in @(Get-ChildItem Env: | ForEach-Object Name)) {
+            if ($name -match '^(GIT_|GH_|GITHUB_TOKEN$|ACTIONS_RUNTIME_|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|NO_PROXY$)') {
+              Remove-Item -LiteralPath ('Env:'+$name) -ErrorAction Stop
+            }
+          }
+          $env:GIT_CONFIG_NOSYSTEM = '1'
+          $env:GIT_CONFIG_GLOBAL = 'NUL'
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'Never'
+          $settings = @('-c','credential.helper=','-c','core.hooksPath=NUL','-c','core.autocrlf=false',
+              '-c','http.followRedirects=false','-c','http.sslVerify=true','-C',$checkout)
+          function Git-Checked([string[]]$Arguments) {
+            $output = & $git @settings @Arguments
+            if ($LASTEXITCODE -ne 0) { throw 'Anonymous public checkout failed' }
+            return $output
+          }
+          Git-Checked @('init','--quiet','--template=') | Out-Null
+          $public = 'https://github.com/lorp-boop/windows-runtime-public-smoke-tests.git'
+          Git-Checked @('fetch','--quiet','--no-tags','--no-recurse-submodules','--depth=1',$public,$env:GITHUB_SHA) | Out-Null
+          if ((Git-Checked @('rev-parse','FETCH_HEAD')) -cne $env:GITHUB_SHA) { throw 'Public fetched commit mismatch' }
+          Git-Checked @('checkout','--quiet','--detach','FETCH_HEAD') | Out-Null
+          if ((Git-Checked @('rev-parse','HEAD')) -cne $env:GITHUB_SHA -or
+              (Git-Checked @('status','--porcelain','--untracked-files=no'))) { throw 'Public checkout mismatch' }
+      - name: Download the single temporary public lock artifact
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: lorp-boop/windows-runtime-public-smoke-tests
+          run-id: '52341334311'
+          artifact-ids: '18070460240'
+          path: ${{ runner.temp }}/cli-public-lock-download
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Admit exact public inputs and assemble the data-only payload
+        shell: pwsh
+        timeout-minutes: 24
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lab = Join-Path $env:RUNNER_TEMP 'cli-public-checkout/lab/cli-source-compile'
+          $reviewed = Join-Path $lab 'reviewed'
+          $download = Join-Path $env:RUNNER_TEMP 'cli-public-lock-download'
+          $code = 'import sys,runpy; from pathlib import Path; main=Path(sys.argv.pop(1)); sys.path.insert(0,str(main.parent)); runpy.run_path(str(main),run_name="__main__")'
+          python -I -B -S -c $code (Join-Path $lab 'staging.py') $reviewed $download
+          if ($LASTEXITCODE -ne 0) { throw 'Public input staging gate stopped' }
+      - name: Run the sealed Hyper-V network-none guest
+        shell: pwsh
+        timeout-minutes: 26
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'cli-public-checkout/lab/cli-source-compile/hyperv-run.ps1')
+      - name: Independently verify removal of the exact owned container
+        if: always()
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'cli-public-compile-data'
+          if (-not (Test-Path -LiteralPath $stage)) { return }
+          if ((Get-Item -LiteralPath $stage -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Unexpected cleanup stage'
+          }
+          $marker = Join-Path $stage 'container-id.txt'
+          $id = $null
+          if (Test-Path -LiteralPath $marker) {
+            $file = Get-Item -LiteralPath $marker -Force
+            if ($file.Length -ne 64 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw 'Unexpected cleanup receipt'
+            }
+            $id = (Get-Content -Raw -LiteralPath $marker).Trim()
+            if ($id -cnotmatch '^[a-f0-9]{64}$') { throw 'Unexpected cleanup identity' }
+          }
+          $config = Join-Path $env:RUNNER_TEMP ('cli-cleanup-'+[Guid]::NewGuid().ToString('N'))
+          $null = New-Item -ItemType Directory -Path $config
+          $docker = (Get-Command docker.exe -ErrorAction Stop).Source
+          $settings = @('--config',$config,'--host','npipe:////./pipe/docker_engine')
+          $label = 'org.deepseek-public-lab.run='+$env:GITHUB_RUN_ID+'-'+$env:GITHUB_RUN_ATTEMPT
+          if ($label -cnotmatch '^org\.deepseek-public-lab\.run=[0-9]+-[0-9]+$') { throw 'Invalid ownership label' }
+          if (-not $id) {
+            $byRun = @(& $docker @settings container ls -a --no-trunc --filter ('label='+$label) --format '{{.ID}}')
+            if ($LASTEXITCODE -ne 0 -or $byRun.Count -gt 1) { throw 'Ambiguous cleanup ownership' }
+            if ($byRun.Count -eq 0) { return }
+            $id = $byRun[0]
+            if ($id -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid cleanup ID from ownership label' }
+          }
+          $owned = @(& $docker @settings container ls -a --no-trunc --filter ('id='+$id) --format '{{.ID}}')
+          if ($LASTEXITCODE -ne 0 -or $owned.Count -gt 1) { throw 'Cannot verify owned ID' }
+          if ($owned.Count -eq 1) {
+            if ($owned[0] -cne $id) { throw 'Non-exact cleanup match' }
+            $raw = & $docker @settings container inspect $id
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot verify owned container label' }
+            $container = ($raw | ConvertFrom-Json)[0]
+            if ($container.Id -cne $id -or $container.Name -cnotmatch '^/public-cli-compile-[a-f0-9]{32}$' -or
+                $container.Config.Labels.'org.deepseek-public-lab.run' -cne ($env:GITHUB_RUN_ID+'-'+$env:GITHUB_RUN_ATTEMPT)) {
+              throw 'Cleanup container ownership mismatch'
+            }
+            & $docker @settings container rm -f $id | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Exact owned ID removal failed' }
+          }
+          $remaining = @(& $docker @settings container ls -a --no-trunc --filter ('id='+$id) --format '{{.ID}}')
+          if ($LASTEXITCODE -ne 0 -or $remaining.Count -ne 0) { throw 'Exact owned ID still present or unknown' }
+          Write-Host 'Independent exact ID cleanup check complete.'

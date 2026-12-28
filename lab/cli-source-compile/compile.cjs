@@ -1,0 +1,179 @@
+'use strict';
+
+// Entry point for the sealed, network-none guest only. A matching environment
+// variable is bookkeeping, never evidence of isolation or payload provenance.
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+const { pathToFileURL } = require('node:url');
+
+const pin = 'a27af8b2726eccfcbdbffc1c79b5100248bb81bc';
+const nodeDigest = '86fc4785327db5f5c7558dc6156c543b433c313e813a222e088086222ab4afa6';
+let phase = 'ADMISSION';
+let diagnostic = {};
+
+function need(ok) {
+  if (!ok) throw new Error('invariant');
+}
+
+function hash(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+function fileHash(file) {
+  return hash(fs.readFileSync(file));
+}
+
+function inside(root, file) {
+  const relative = path.relative(root, file);
+  return relative !== '' && !path.isAbsolute(relative)
+    && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
+
+function childPath(root, relative) {
+  need(typeof relative === 'string' && !relative.includes('\\') && !relative.includes(':')
+    && relative.split('/').every(part => part && part !== '.' && part !== '..'));
+  const dest = path.resolve(root, relative);
+  need(inside(root, dest));
+  return dest;
+}
+
+function readObject(file, limit) {
+  const size = fs.lstatSync(file);
+  need(size.isFile() && size.size > 0 && size.size <= limit);
+  const object = JSON.parse(fs.readFileSync(file, 'utf8'));
+  need(object !== null && typeof object === 'object' && !Array.isArray(object));
+  return object;
+}
+
+function fixedFile(file, limit) {
+  const item = fs.lstatSync(file);
+  need(item.isFile() && item.size > 0 && item.size <= limit);
+}
+
+function verifySource(source, original) {
+  for (const [relative, meta] of Object.entries(original)) {
+    const file = childPath(source, relative);
+    const item = fs.lstatSync(file);
+    need(item.isFile() && item.size === meta.size && fileHash(file) === meta.sha256);
+  }
+}
+
+function inspectSource(source, expected) {
+  const dirs = [source];
+  const seen = new Set();
+  while (dirs.length) {
+    for (const entry of fs.readdirSync(dirs.pop(), { withFileTypes: true })) {
+      // The independent payload verifier checks each admitted placement and link.
+      if (entry.name === 'node_modules') continue;
+      const full = path.join(entry.parentPath, entry.name);
+      const relative = path.relative(source, full).split(path.sep).join('/');
+      if (entry.isDirectory()) dirs.push(full);
+      else {
+        need(entry.isFile() && expected.has(relative) && !seen.has(relative));
+        seen.add(relative);
+      }
+    }
+  }
+  need(seen.size === expected.size);
+}
+
+function compile(cwd, args, timeout) {
+  const result = spawnSync(process.execPath, args, {
+    cwd, timeout, maxBuffer: 1024 * 1024, encoding: 'utf8', windowsHide: true,
+  });
+  const output = (result.stdout || '') + '\n' + (result.stderr || '');
+  if (result.error || result.status !== 0 || result.signal) {
+    diagnostic = {
+      exit: Number.isInteger(result.status) && result.status >= 0 && result.status < 256 ? result.status : null,
+      timeout: result.error?.code === 'ETIMEDOUT',
+      missingModule: /ERR_MODULE_NOT_FOUND|Cannot find module|Cannot resolve/i.test(output),
+      typertAnalysis: /TypertAnalysisError|TypertEmitError/i.test(output),
+      tsCodes: [...new Set(output.match(/\bTS\d{4,5}\b/g) || [])].sort().slice(0, 12),
+    };
+    throw new Error('build failed');
+  }
+  return output;
+}
+
+function main() {
+  const layout = readObject(path.join(__dirname, 'layout.json'), 4 * 1024 * 1024);
+  // Checked before resolving any tool or accepting any guest workspace.
+  need(/^[a-f0-9]{64}$/.test(layout.final_markdown_lock_sha256 || '')
+    && layout.missing_or_unapproved_packages.length === 0);
+  need(layout.public_source.commit === pin
+    && layout.node.exe_sha256 === nodeDigest
+    && process.platform === 'win32' && process.arch === 'x64'
+    && process.version === 'v24.22.3' && fileHash(process.execPath) === nodeDigest);
+  need(process.argv.length === 4 && process.env.PUBLIC_CLI_GUEST_PREFLIGHT === 'VERIFIED'
+    && !process.env.NODE_OPTIONS && !process.env.NODE_PATH);
+  const source = fs.realpathSync(process.argv[2]);
+  const slot = path.dirname(source);
+  const temp = fs.realpathSync(os.tmpdir());
+  need(path.basename(source) === 'source' && inside(temp, slot));
+  const lock = path.join(slot, 'candidate-lock.yaml');
+  fixedFile(lock, 16 * 1024 * 1024);
+  need(fileHash(lock) === layout.final_markdown_lock_sha256);
+
+  phase = 'SOURCE';
+  const original = readObject(process.argv[3], 8 * 1024 * 1024);
+  const products = new Set(layout.expected_products);
+  need(Object.keys(original).length === 26549 && products.size === 280
+    && layout.typert_contributor_paths.length === 56 && layout.cli_reference_configs.length === 89
+    && layout.typert_contributor_paths.every(p => [...products].filter(f => f.startsWith(p + '/lib/')).length === 5)
+    && [...products].every(p => !Object.hasOwn(original, p)));
+  inspectSource(source, new Set(Object.keys(original)));
+  verifySource(source, original);
+
+  phase = 'TOOLS';
+  const tool = relative => {
+    const target = fs.realpathSync(childPath(source, relative));
+    need(inside(slot, target));
+    fixedFile(target, 16 * 1024 * 1024);
+    return target;
+  };
+  const loader = pathToFileURL(tool('node_modules/tsx/dist/esm/index.mjs')).href;
+  const tsc = tool('node_modules/typescript/bin/tsc');
+  const tsdown = tool('node_modules/tsdown/dist/run.mjs');
+  const cli = childPath(source, 'apps/cli');
+
+  phase = 'TYPERT';
+  const generated = compile(source, ['--max-old-space-size=4096', '--import', loader,
+    childPath(source, 'scripts/generate-typert.ts')], 300000);
+  need(/^generate-typert: wrote 56 Typert artifact\(s\) for 56 package\(s\) in [0-9.]+s$/m.test(generated));
+
+  phase = 'PRODUCTS';
+  inspectSource(source, new Set([...Object.keys(original), ...products]));
+  verifySource(source, original);
+  for (const product of products) fixedFile(childPath(source, product), 8 * 1024 * 1024);
+
+  phase = 'TSC';
+  compile(source, ['--max-old-space-size=4096', tsc, '-b', 'apps/cli/tsconfig.json', '--pretty', 'false'], 300000);
+  for (const name of ['installed-bin', 'profile-boot']) {
+    fixedFile(childPath(cli, 'lib/types/' + name + '.js'), 16 * 1024 * 1024);
+    fixedFile(childPath(cli, 'lib/types/' + name + '.d.ts'), 16 * 1024 * 1024);
+  }
+
+  phase = 'BUNDLE';
+  compile(cli, ['--max-old-space-size=4096', tsdown, '--config-loader', 'native', '--config', 'tsdown.config.ts'], 180000);
+  const bundles = {};
+  for (const name of ['bin.js', 'profile-boot.js']) {
+    const file = childPath(cli, 'lib/' + name);
+    fixedFile(file, 64 * 1024 * 1024);
+    compile(cli, ['--check', file], 30000);
+    bundles[name] = fileHash(file);
+  }
+  verifySource(source, original);
+  process.stdout.write('PUBLIC_CLI_COMPILE_RESULT_V1:' + JSON.stringify({
+    contributors: 56, products: 280, cliProjects: 89, bundles,
+  }) + '\n');
+}
+
+try {
+  main();
+} catch {
+  process.stdout.write('PUBLIC_CLI_COMPILE_FAILED_V1:' + JSON.stringify({ phase, ...diagnostic }) + '\n');
+  process.exitCode = 1;
+}
