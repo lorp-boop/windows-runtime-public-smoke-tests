@@ -17,6 +17,12 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - name: Check out the public lock verifier only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
       - name: Confirm hosted Windows runner and synthetic filesystem fixture
         run: |
           $ErrorActionPreference = 'Stop'
@@ -358,11 +364,9 @@ jobs:
             if(Test-Path -LiteralPath (Join-Path $repo 'node_modules')){throw 'Unexpected installation during lock-only resolution'}
             $postDelta=@(git -C $repo diff --name-only);$newFiles=@(git -C $repo ls-files --others --exclude-standard)
             if($LASTEXITCODE -ne 0 -or $postDelta.Count -ne 2 -or @($postDelta|Where-Object {$_ -notin @('pnpm-workspace.yaml','pnpm-lock.yaml')}).Count -ne 0 -or $newFiles.Count -ne 1 -or $newFiles[0] -cne $patchRel){throw 'Unexpected markdown checkout file changes'}
-            $resolved=Get-Content -LiteralPath $lock -Raw -Encoding utf8
-            $packagesHeader=[regex]::Match($resolved,'(?m)^packages:\s*$')
-            if(-not $packagesHeader.Success){throw 'Lock package section missing'}
-            $packageText=$resolved.Substring($packagesHeader.Index)
-            if($packageText -match '(?m)^  [''"]?katex@0\.16\.47[''"]?\s*:' -or $packageText -notmatch '(?m)^  [''"]?katex@0\.18\.2[''"]?\s*:' -or -not $packageText.Contains($katex.dist.integrity) -or -not $resolved.Contains('@types/yauzl@3.4.0>@types/node: 22.20.1')){throw 'Markdown fix absent'}
+            $parser = Join-Path $env:GITHUB_WORKSPACE 'lab/markdown-smoke/check_markdown_lock.py'
+            & python -I -B -S $parser $lock
+            if ($LASTEXITCODE -ne 0) { throw 'Structured Markdown security lock assertions failed; no export' }
             $newDigest = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
             Write-Host "Markdown source security candidate lock digest: $newDigest"
             Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "candidate_sha=$newDigest" -Encoding utf8
