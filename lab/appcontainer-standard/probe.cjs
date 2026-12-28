@@ -28,18 +28,47 @@ async function main(){
  checks.outsideListDenied=den(()=>fs.readdirSync(cfg.outsideDir));
  progress('environment-check');
  const pathFields=new Set(['TEMP','TMP','LOCALAPPDATA']);
- const equivalentPaths={};
+ const equivalentPaths={},redirectedPaths={};
+ const expectedRedirect={LOCALAPPDATA:cfg.redirectRoot,TEMP:path.join(cfg.redirectRoot,'Temp'),TMP:path.join(cfg.redirectRoot,'Temp')};
+ function exactOwnedRedirect(actualValue,key){
+  const wanted=expectedRedirect[key];
+  if(typeof actualValue!=='string'||typeof wanted!=='string'||!/^[A-Za-z]:\\/.test(actualValue)||!/^[A-Za-z]:\\/.test(wanted))return false;
+  const canonical=x=>path.win32.resolve(x).toUpperCase();
+  if(canonical(actualValue)!==canonical(wanted))return false;
+  const rel=path.win32.relative(cfg.allowed,wanted);if(!rel||path.win32.isAbsolute(rel)||rel==='..'||rel.startsWith('..\\'))return false;
+  let at=cfg.allowed;
+  try{
+   for(const part of rel.split('\\')){at=path.win32.join(at,part);const st=fs.lstatSync(at);if(!st.isDirectory()||st.isSymbolicLink())return false;}
+   return true;
+  }catch{return false;}
+ }
+
  function equivalentDirectory(a,b){
   if(typeof a!=='string'||typeof b!=='string'||!/^[A-Za-z]:\\/.test(a)||!/^[A-Za-z]:\\/.test(b))return false;
   const canonical=x=>path.win32.resolve(x).toUpperCase();
   if(canonical(a)!==canonical(b))return false;
   try{const x=fs.lstatSync(a,{bigint:true}),y=fs.lstatSync(b,{bigint:true});return x.isDirectory()&&y.isDirectory()&&!x.isSymbolicLink()&&!y.isSymbolicLink()&&x.dev===y.dev&&x.ino===y.ino&&x.ino!==0n;}catch{return false;}
  }
- checks.exactEnvironment=Object.keys(actual).length===Object.keys(expected).length&&Object.entries(expected).every(([k,v])=>{
+ const envPairs=Object.entries(expected).map(([k,v])=>{
   if(actual[k]===v)return true;
   if(!pathFields.has(k))return false;
-  equivalentPaths[k]=equivalentDirectory(actual[k],v);return equivalentPaths[k];
+  equivalentPaths[k]=equivalentDirectory(actual[k],v);redirectedPaths[k]=exactOwnedRedirect(actual[k],k);
+  return equivalentPaths[k]||redirectedPaths[k];
  });
+ checks.exactEnvironment=Object.keys(actual).length===Object.keys(expected).length&&envPairs.every(Boolean);
+ progress('redirect-writable');
+ checks.redirectWritable=false;
+ if(checks.exactEnvironment){
+   try{
+    const dirs=[...new Set(['TEMP','TMP','LOCALAPPDATA'].map(k=>actual[k]))];
+    for(const dir of dirs){
+      const f=path.join(dir,role+'-redirect-marker');fs.writeFileSync(f,'fixture-only',{flag:'wx'});
+      if(fs.readFileSync(f,'utf8')!=='fixture-only')throw Error('REDIRECT_READBACK');fs.unlinkSync(f);
+    }
+    checks.redirectWritable=true;
+   }catch{}
+ }
+
 
  progress('module-cjs');checks.commonjs=require(path.join(cfg.controls,'fixture.cjs'))===42;
  progress('module-esm');checks.esm=(await import(require('node:url').pathToFileURL(path.join(cfg.controls,'fixture.mjs')).href)).answer===42;
@@ -54,7 +83,13 @@ async function main(){
  const norm=s=>typeof s==='string'?path.win32.normalize(s).toLowerCase():'';
  const under=(root,value)=>{const a=norm(root),b=norm(value);return !!a&&(a===b||b.startsWith(a.endsWith('\\')?a:a+'\\'));};
  const changedClass={};for(const k of changed){changedClass[k]=under(cfg.allowed,actual[k])?'fixture':under(cfg.syntheticProfile,actual[k])?'synthetic-profile':under(expected.SYSTEMROOT,actual[k])?'system-root':'other';}
- const envEvidence={expectedCount:Object.keys(expected).length,actualCount:Object.keys(actual).length,missing,changed,changedClass,equivalentPaths,extraKnown:extras.filter(k=>knownExtra.has(k)).sort(),extraUnknown:extras.filter(k=>!knownExtra.has(k)).length,secretLike:extras.filter(k=>/TOKEN|SECRET|PASSWORD|GITHUB|ACTIONS|API_KEY|CREDENTIAL/i.test(k)).length};
+ const relativeShape={};
+ for(const k of changed){
+   if(!pathFields.has(k)||!under(cfg.allowed,actual[k]))continue;
+   const parts=path.win32.relative(cfg.allowed,actual[k]).split('\\');
+   relativeShape[k]=parts.map(x=>x.toLowerCase()===cfg.appContainerName.toLowerCase()?'moniker':x.toLowerCase()===cfg.packageSid.toLowerCase()?'sid':/^(packages|ac|temp|local|localcache)$/i.test(x)?x.toLowerCase():'other').join('/');
+ }
+ const envEvidence={expectedCount:Object.keys(expected).length,actualCount:Object.keys(actual).length,missing,changed,changedClass,equivalentPaths,redirectedPaths,relativeShape,extraKnown:extras.filter(k=>knownExtra.has(k)).sort(),extraUnknown:extras.filter(k=>!knownExtra.has(k)).length,secretLike:extras.filter(k=>/TOKEN|SECRET|PASSWORD|GITHUB|ACTIONS|API_KEY|CREDENTIAL/i.test(k)).length};
  const result={nonce:cfg.nonce,role,pid:process.pid,checks,network,networkCodes:netErrorCodes,environmentEvidence:envEvidence};
  if(role==='parent'){
    progress('spawn-child');const proc=cp.spawn(process.execPath,['--preserve-symlinks','--preserve-symlinks-main',__filename,process.argv[2],'child'],{cwd:p,env:process.env,windowsHide:true,stdio:[0,1,2]});

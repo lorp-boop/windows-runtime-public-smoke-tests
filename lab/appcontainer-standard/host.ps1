@@ -25,7 +25,7 @@ $sid=[PublicAcFixture]::Derive($profile)
 $names=@(('public-acstd-in-'+$tag),('public-acstd-out-'+$tag))
 $canaryList=[Collections.Generic.List[object]]::new()
 $userSid='';$profilePath='';$p=$null;$secret=$null;$random=$null;$result=$null
-$checks=[ordered]@{hosted=$true;account=$false;notAdmin=$false;acl=$false;lowWritable=$false;firewallBefore=$false;positiveCanaries=$false;canariesStillLive=$false;nodeDigest=$false;hostStation=$false;workerStandard=$false;childToken=$false;workerGate=$false;rootChildExact=$false;rootChildTokens=$false;syntheticChecks=$false;firewallAfter=$false;noNetworkReceipts=$false;sentinelUnchanged=$false;workerResult=$false;normalExit=$false;cleanup=$false}
+$checks=[ordered]@{hosted=$true;account=$false;notAdmin=$false;acl=$false;lowWritable=$false;firewallBefore=$false;positiveCanaries=$false;canariesStillLive=$false;nodeDigest=$false;redirectFixture=$false;hostStation=$false;workerStandard=$false;childToken=$false;workerGate=$false;rootChildExact=$false;rootChildTokens=$false;syntheticChecks=$false;firewallAfter=$false;noNetworkReceipts=$false;sentinelUnchanged=$false;workerResult=$false;normalExit=$false;cleanup=$false}
 $cleanup=[ordered]@{process=$false;station=$false;profile=$false;account=$false;rules=$false;roots=$false}
 function Receipt {
  [IO.File]::WriteAllText($receipt,([ordered]@{tag=$tag;username=$username;userSid=$userSid;packageSid=$sid;profile=$profile;stationName=$stationName;profilePath=$profilePath;expectedProfile=$expectedProfile;rules=$names;root=$root;outside=$outside}|ConvertTo-Json -Compress))
@@ -223,8 +223,18 @@ try{
  $envBlock=@(('SystemRoot='+$env:SystemRoot),('WINDIR='+$env:SystemRoot),('SystemDrive='+$env:SystemDrive),('PATH='+(Join-Path $env:SystemRoot 'System32')),
  ('TEMP='+$allowed),('TMP='+$allowed),('USERPROFILE='+$allowed),('LOCALAPPDATA='+$allowed),('APPDATA='+$allowed))
  if($envBlock.Count -ne 9){throw 'ENV_SHAPE'}
+ $redirectRoot=Join-Path $allowed ('Packages\'+$profile+'\AC')
+ $redirectTemp=Join-Path $redirectRoot 'Temp'
+ foreach($path in @((Join-Path $allowed 'Packages'),(Join-Path $allowed ('Packages\'+$profile)),$redirectRoot,$redirectTemp)){
+  if(Test-Path -LiteralPath $path){throw 'REDIRECT_COLLISION'}
+  $null=New-Item -ItemType Directory -Path $path
+  $f=Get-Item -LiteralPath $path -Force;if($f.FullName -cne $path -or -not $f.PSIsContainer -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'REDIRECT_PATH'}
+  $rights=@((Get-Acl -LiteralPath $path).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])|Where-Object {$_.IdentityReference.Value -ceq $sid -or $_.IdentityReference.Value -ceq $userSid})
+  if($rights.Count -ne 2 -or @($rights|Where-Object {$_.AccessControlType -ne 'Allow' -or ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Modify) -ne [Security.AccessControl.FileSystemRights]::Modify}).Count){throw 'REDIRECT_ACL'}
+ }
+ $checks.redirectFixture=$true
  $nonce=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
- $cfg=[ordered]@{nonce=$nonce;controls=$controls;allowed=$allowed;readOnly=$readOnly;outsideRead=$sentinel;outsideCreate=$outsideCreate;outsideDir=$outside;syntheticProfile=$expectedProfile;environment=$envBlock;
+ $cfg=[ordered]@{nonce=$nonce;controls=$controls;allowed=$allowed;readOnly=$readOnly;outsideRead=$sentinel;outsideCreate=$outsideCreate;outsideDir=$outside;syntheticProfile=$expectedProfile;redirectRoot=$redirectRoot;appContainerName=$profile;packageSid=$sid;environment=$envBlock;
       canaries=@($canaryList|ForEach-Object {[ordered]@{key=$_.key;protocol=$_.protocol;host=$_.host;family=$_.family;port=$_.port}})}
  [IO.File]::WriteAllText((Join-Path $controls 'config.json'),($cfg|ConvertTo-Json -Depth 6 -Compress),$utf)
  $stage='private-station'
@@ -306,15 +316,15 @@ try{
    $netCodes=@('EACCES','EPERM','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH','ETIMEDOUT','EADDRNOTAVAIL','ECONNRESET','EAFNOSUPPORT','EINVAL','UNKNOWN','other')
    $ev=[ordered]@{}
    foreach($rec in @($a,$b)){
-    $e=$rec.environmentEvidence;$safeE=[ordered]@{expectedCount=$e.expectedCount;actualCount=$e.actualCount;missing=@($e.missing|Where-Object {$_ -cin $envKeys});changed=@($e.changed|Where-Object {$_ -cin $envKeys});changedClass=[ordered]@{};equivalentPaths=[ordered]@{};extraKnown=@($e.extraKnown|Where-Object {$_ -cin $extraKeys});extraUnknown=$e.extraUnknown;secretLike=$e.secretLike;netCodes=[ordered]@{}}
-    foreach($key in $safeE.changed){if($e.changedClass[$key] -cin @('fixture','synthetic-profile','system-root','other')){$safeE.changedClass[$key]=$e.changedClass[$key]};if($key -cin @('TEMP','TMP','LOCALAPPDATA')){$safeE.equivalentPaths[$key]=$e.equivalentPaths[$key] -is [bool] -and $e.equivalentPaths[$key]}}
+    $e=$rec.environmentEvidence;$safeE=[ordered]@{expectedCount=$e.expectedCount;actualCount=$e.actualCount;missing=@($e.missing|Where-Object {$_ -cin $envKeys});changed=@($e.changed|Where-Object {$_ -cin $envKeys});changedClass=[ordered]@{};equivalentPaths=[ordered]@{};redirectedPaths=[ordered]@{};relativeShape=[ordered]@{};extraKnown=@($e.extraKnown|Where-Object {$_ -cin $extraKeys});extraUnknown=$e.extraUnknown;secretLike=$e.secretLike;netCodes=[ordered]@{}}
+    foreach($key in $safeE.changed){if($e.changedClass[$key] -cin @('fixture','synthetic-profile','system-root','other')){$safeE.changedClass[$key]=$e.changedClass[$key]};if($key -cin @('TEMP','TMP','LOCALAPPDATA')){$safeE.equivalentPaths[$key]=$e.equivalentPaths[$key] -is [bool] -and $e.equivalentPaths[$key];$safeE.redirectedPaths[$key]=$e.redirectedPaths[$key] -is [bool] -and $e.redirectedPaths[$key];if($e.relativeShape[$key] -cmatch '^(?:packages|ac|temp|local|localcache|moniker|sid|other)(?:/(?:packages|ac|temp|local|localcache|moniker|sid|other)){0,7}$'){$safeE.relativeShape[$key]=$e.relativeShape[$key]}}}
     foreach($c in $canaryList){$code=$rec.networkCodes[$c.key];if($code -cin $netCodes){$safeE.netCodes[$c.key]=$code}}
     $ev[$rec.role]=$safeE
    }
    Write-Host ('PUBLIC_ACSTD_ENV_NET_DIAGNOSTIC_V1:'+($ev|ConvertTo-Json -Compress -Depth 5))
 
 
-   $keys=@('ownRead','ownWrite','readonlyWriteDenied','outsideReadDenied','outsideWriteDenied','outsideCreateDenied','outsideListDenied','exactEnvironment','commonjs','esm','json')+@($canaryList|ForEach-Object{$_.key})
+   $keys=@('ownRead','ownWrite','readonlyWriteDenied','outsideReadDenied','outsideWriteDenied','outsideCreateDenied','outsideListDenied','exactEnvironment','redirectWritable','commonjs','esm','json')+@($canaryList|ForEach-Object{$_.key})
    $valid=$true
    foreach($r in @($a,$b)){
       if($r.checks -isnot [System.Collections.IDictionary] -or $r.checks.Count -ne $keys.Count){$valid=$false;continue}
@@ -361,7 +371,7 @@ try{
  try{if(-not $result -and $status -and (Test-Path -LiteralPath (Join-Path $status 'result.json'))){$result=Read-Json (Join-Path $status 'result.json')}}catch{}
  # Independent diagnostic-only readback. A failure before holder verification is NOT a negative test PASS.
  $diagnostic=[ordered]@{parentPhase='unknown';parentCode='unknown';childPhase='unknown';childCode='unknown';postNoCanaryReceipts=$false;postSentinelUnchanged=$false}
- $phaseList=@('config-read','environment','own-write','file-and-module','own-read','own-write-check','readonly','outside','environment-check','module-cjs','module-esm','module-json','network','spawn-child','parent-result','child-result')
+ $phaseList=@('config-read','environment','own-write','file-and-module','own-read','own-write-check','readonly','outside','environment-check','redirect-writable','module-cjs','module-esm','module-json','network','spawn-child','parent-result','child-result')
  $codeList=@('EACCES','EPERM','ENOENT','EEXIST','EINVAL','ERR_MODULE_NOT_FOUND','MODULE_NOT_FOUND','ERR_UNSUPPORTED_ESM_URL_SCHEME','other')
  try{if($allowed -and (Test-Path -LiteralPath $allowed)){
   foreach($role in @('parent','child')){
