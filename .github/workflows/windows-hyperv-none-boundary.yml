@@ -58,7 +58,7 @@ jobs:
                   }finally{$res.Dispose();$req.Dispose()}
               }finally{$c.Dispose();$h.Dispose()}
           }
-          $top=Get-McrManifest 'ltsc2025'
+          $top=Get-McrManifest 'sha256:cc15688f7b59064f06dbeeb79b065a5901bd995842606fd12c9ddf0a029f80ee'
           if($top.doc.manifests){
               $matches=@($top.doc.manifests | Where-Object {$_.platform.os -eq 'windows' -and $_.platform.architecture -eq 'amd64' -and $_.platform.'os.version' -match '^10\.0\.26100\.'})
               if($matches.Count -ne 1){throw 'Official LTSC2025 platform candidate ambiguous; no pull'}
@@ -125,14 +125,36 @@ jobs:
           $enc=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
           $name='public-loopback-'+[Guid]::NewGuid().ToString('N')
           $id=$null
+          function Test-EmptyCollection($value){
+              if($null -eq $value){return $true}
+              if($value -is [System.Collections.IDictionary]){return $value.Count -eq 0}
+              if($value -is [System.Management.Automation.PSCustomObject]){return @($value.PSObject.Properties).Count -eq 0}
+              if($value -is [System.Array]){return $value.Count -eq 0}
+              return $false
+          }
           function Verify-Container([object]$x){
-              if($x.Name -ne ('/'+$name) -or $x.HostConfig.Isolation -ne 'hyperv' -or $x.HostConfig.NetworkMode -ne 'none' -or $x.Config.User -ne 'ContainerUser' -or $x.Mounts.Count -ne 0 -or $x.HostConfig.Binds -or $x.HostConfig.PortBindings -or $x.HostConfig.Privileged -or $x.HostConfig.PublishAllPorts){throw 'Container boundary configuration mismatch'}
-              if($x.Config.Env | Where-Object {$_ -match '^(GITHUB_|ACTIONS_|RUNNER_|.*TOKEN=|.*PASSWORD=|.*SECRET=)'}){throw 'Unexpected credential-bearing environment'}
-              if($x.NetworkSettings.Networks){
+              $check=[ordered]@{
+                  name=($x.Name -ceq ('/'+$name))
+                  isolation=($x.HostConfig.Isolation -ceq 'hyperv')
+                  networkMode=($x.HostConfig.NetworkMode -ceq 'none')
+                  user=($x.Config.User -ceq 'ContainerUser')
+                  noMounts=(Test-EmptyCollection $x.Mounts)
+                  noBinds=(Test-EmptyCollection $x.HostConfig.Binds)
+                  noPortBindings=(Test-EmptyCollection $x.HostConfig.PortBindings)
+                  privilegedOff=($x.HostConfig.Privileged -eq $false)
+                  publishAllPortsOff=($x.HostConfig.PublishAllPorts -eq $false)
+                  noCredentialEnv=(@($x.Config.Env | Where-Object {$_ -match '^(GITHUB_|ACTIONS_|RUNNER_|.*TOKEN=|.*PASSWORD=|.*SECRET=)'}).Count -eq 0)
+              }
+              $networkOK=$true
+              if(-not (Test-EmptyCollection $x.NetworkSettings.Networks)){
                   foreach($p in $x.NetworkSettings.Networks.PSObject.Properties){
-                      if($p.Name -ne 'none' -or $p.Value.IPAddress -or $p.Value.GlobalIPv6Address -or $p.Value.Gateway -or $p.Value.IPv6Gateway -or $p.Value.EndpointID){throw 'Unexpected attached network endpoint'}
+                      if($p.Name -cne 'none' -or $p.Value.IPAddress -or $p.Value.GlobalIPv6Address -or $p.Value.Gateway -or $p.Value.IPv6Gateway -or $p.Value.EndpointID){$networkOK=$false}
                   }
               }
+              $check['noAttachedEndpoints']=$networkOK
+              Write-Host ('Boundary checks: '+($check|ConvertTo-Json -Compress))
+              $failed=@($check.GetEnumerator()|Where-Object {$_.Value -ne $true}|ForEach-Object Key)
+              if($failed.Count){throw ('Container boundary configuration mismatch: '+($failed -join ','))}
           }
           try {
               $raw=Docker-Checked @('create','--pull','never','--isolation','hyperv','--network','none','--user','ContainerUser','--name',$name,'--entrypoint','powershell.exe',$ref,'-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$enc)
