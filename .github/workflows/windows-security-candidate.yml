@@ -280,3 +280,31 @@ jobs:
           } finally {
             Pop-Location
           }
+
+      - name: Validate single public candidate lock for temporary export
+        id: public_lock_export
+        if: ${{ always() && !cancelled() && github.event_name == 'push' && github.run_attempt == 1 && github.event.head_commit.message == 'Export verified public dependency lock once' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Unexpected runner' }
+          $repo = Join-Path $env:RUNNER_TEMP 'public-upstream'
+          $lock = Join-Path $repo 'pnpm-lock.yaml'
+          if (-not (Test-Path -LiteralPath $lock -PathType Leaf)) { throw 'Candidate missing' }
+          $file = Get-Item -LiteralPath $lock -Force
+          if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 16777216) { throw 'Unexpected candidate file' }
+          if ((Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'ca23b3dd0d7e443bff56edf9c792c992b3c595ae4931154500ae05c54ab65d09') { throw 'Candidate digest differs; no export' }
+          if (Test-Path -LiteralPath (Join-Path $repo 'node_modules')) { throw 'Unexpected installation' }
+          $delta = @(git -C $repo diff --name-only)
+          if ($LASTEXITCODE -ne 0 -or $delta.Count -ne 2 -or @($delta | Where-Object { $_ -notin @('pnpm-workspace.yaml','pnpm-lock.yaml') }).Count -ne 0) { throw 'Unexpected source delta' }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'ready=true' -Encoding utf8
+          Write-Host 'PASS: exact public lock candidate; authorized temporary export only.'
+      - name: Upload single verified public lock for one day
+        if: ${{ always() && !cancelled() && steps.public_lock_export.outputs.ready == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: public-candidate-lock
+          path: ${{ runner.temp }}/public-upstream/pnpm-lock.yaml
+          retention-days: 1
+          if-no-files-found: error
+          include-hidden-files: false
+          overwrite: false
