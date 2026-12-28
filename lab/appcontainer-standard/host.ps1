@@ -331,6 +331,13 @@ try{
     if($c.junctionExit -is [ValueType] -and $c.junctionExit -ge 0 -and $c.junctionExit -lt 256){$safe.junctionExit=$c.junctionExit}
     if($c.junctionStderrClass -cin @('permission','module','syntax','other','empty')){$safe.junctionStderrClass=$c.junctionStderrClass}
     if($c.junctionStdoutClass -cin @('expected','placement-failed','other','empty')){$safe.junctionStdoutClass=$c.junctionStdoutClass}
+    foreach($key in @('slotRealpath','slotNative','tempRealpath','tempNative')){
+      $v=$c[$key];if($v){$safe[$key]=[ordered]@{ok=($v.ok -eq $true);code=if($v.code -cin $compatCodes){$v.code}else{$null}}}
+    }
+    $jd=$c.junctionDiagnostic
+    $stageAllowed=@('ENTRY','SLOT_REALPATH','TEMP_REALPATH','FIXTURE_MKDIR','FIXTURE_PARENTS','TARGET_MKDIR','TARGET_REALPATH','MARKER_WRITE','JUNCTION_CREATE','JUNCTION_READBACK')
+    $sysAllowed=@('realpath','lstat','stat','mkdir','symlink','open','read','write','readlink','unlink','none-or-other')
+    if($jd -and $jd.stage -cin $stageAllowed){$safe.junctionDiagnostic=[ordered]@{stage=$jd.stage;code=if($jd.code -cin ($compatCodes+@('ELOOP','UNKNOWN','ERR_INVALID_ARG_VALUE','none-or-other'))){$jd.code}else{'other'};syscall=if($jd.syscall -cin $sysAllowed){$jd.syscall}else{'other'}}}
     $comp[$rec.role]=$safe
    }
    Write-Host ('PUBLIC_ACSTD_COMPATIBILITY_V1:'+($comp|ConvertTo-Json -Compress -Depth 4))

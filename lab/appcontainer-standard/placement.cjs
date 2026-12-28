@@ -11,6 +11,7 @@ const device = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])$/i;
 const lexical = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const canonical = name => name.normalize('NFC').toUpperCase();
 const same = (a, b) => canonical(a) === canonical(b);
+let diagnosticStage='ENTRY';
 
 function need(ok, reason) {
   if (!ok) throw new Error(reason);
@@ -189,14 +190,17 @@ function verifyEdges(slot, item) {
   for (const edge of item.edges) {
     const link = confined(dir, edge.alias);
     const target = confined(slot, edge.target);
+    diagnosticStage='JUNCTION_READBACK';
     need(fs.lstatSync(link).isSymbolicLink() && same(fs.realpathSync(link), target)
       && same(fs.realpathSync(target), target), 'LINK_READBACK');
   }
 }
 
 function probeJunctions(slot) {
+  diagnosticStage='FIXTURE_MKDIR';
   const fixture = confined(slot, 'junction-fixture');
   fs.mkdirSync(fixture);
+  diagnosticStage='FIXTURE_PARENTS';
   regularParents(slot, fixture);
   const vectors = [
     { target: 'target-a', alias: 'link-a', marker: 'public-junction-a\n' },
@@ -204,14 +208,19 @@ function probeJunctions(slot) {
   ];
   for (const item of vectors) {
     const target = confined(fixture, item.target);
+    diagnosticStage='TARGET_MKDIR';
     fs.mkdirSync(target);
+    diagnosticStage='TARGET_REALPATH';
     need(same(fs.realpathSync(target), target), 'JUNCTION_TARGET');
+    diagnosticStage='MARKER_WRITE';
     fs.writeFileSync(confined(target, 'marker.txt'), item.marker, { flag: 'wx' });
+    diagnosticStage='JUNCTION_CREATE';
     fs.symlinkSync(target, confined(fixture, item.alias), 'junction');
   }
   for (const item of vectors) {
     const target = confined(fixture, item.target);
     const link = confined(fixture, item.alias);
+    diagnosticStage='JUNCTION_READBACK';
     need(fs.lstatSync(link).isSymbolicLink() && same(fs.realpathSync(link), target)
       && fs.readFileSync(confined(link, 'marker.txt'), 'utf8') === item.marker, 'JUNCTION_READBACK');
   }
@@ -223,7 +232,9 @@ function run() {
   need(process.argv.length === 4 && ['probe', 'create', 'verify'].includes(mode)
     && process.platform === 'win32' && process.arch === 'x64'
     && process.version === 'v24.22.3' && process.env.PUBLIC_CLI_GUEST_PREFLIGHT === 'VERIFIED', 'GUEST_ONLY');
+  diagnosticStage='SLOT_REALPATH';
   const slot = fs.realpathSync(slotInput);
+  diagnosticStage='TEMP_REALPATH';
   need(same(slot, path.resolve(slotInput)) && within(fs.realpathSync(os.tmpdir()), slot)
     && /^cli-build-[a-f0-9]{32}$/.test(path.basename(slot)), 'GUEST_SLOT');
   if (mode === 'probe') {
@@ -301,6 +312,9 @@ if (require.main === module) {
   } catch (error) {
     const tag = /^[A-Z_]{1,32}$/.test(error.message) ? error.message : 'SYSTEM';
     process.stdout.write('PUBLIC_CLI_PLACEMENT_FAILED_V1:' + tag + '\n');
+    const codes=new Set(['EACCES','EPERM','ENOENT','EEXIST','EINVAL','ETIMEDOUT','ENOSYS','ENOTSUP','EISDIR','ENOTDIR','EBUSY','ELOOP','UNKNOWN','ERR_INVALID_ARG_VALUE']);
+    const calls=new Set(['realpath','lstat','stat','mkdir','symlink','open','read','write','readlink','unlink']);
+    process.stdout.write('PUBLIC_AC_JUNCTION_DIAG_V1:'+JSON.stringify({stage:diagnosticStage,code:codes.has(error.code)?error.code:'none-or-other',syscall:calls.has(error.syscall)?error.syscall:'none-or-other'})+'\n');
     process.exitCode = 1;
   }
 }

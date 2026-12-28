@@ -90,13 +90,20 @@ async function compatibility(cfg,role){
   if(out.ownedStdio){
    stage('junction-start');
    try{
+    const pathCheck=(fn,p)=>{try{return {ok:same(fn(p),p),code:null};}catch(e){return {ok:false,code:code(e)};}};
+    out.slotRealpath=pathCheck(fs.realpathSync,slot);out.slotNative=pathCheck(fs.realpathSync.native,slot);
+    out.tempRealpath=pathCheck(fs.realpathSync,temp);out.tempNative=pathCheck(fs.realpathSync.native,temp);
     const env={...process.env,PUBLIC_CLI_GUEST_PREFLIGHT:'VERIFIED'};
     const r=await runWithFiles(process.execPath,['--preserve-symlinks','--preserve-symlinks-main',path.join(cfg.controls,'placement.cjs'),'probe',slot],slot,env,slot,'junction-fixture-run');
     out.junctionExit=Number.isInteger(r.status)&&r.status>=0&&r.status<256?r.status:null;
     out.junctionStderrClass=/EPERM|EACCES/i.test(r.stderr)?'permission':/ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|Cannot find module/i.test(r.stderr)?'module':/SyntaxError/i.test(r.stderr)?'syntax':r.stderr?'other':'empty';
-    out.junctionStdoutClass=/^PUBLIC_CLI_JUNCTIONS_V1:2\/2\s*$/.test(r.stdout)?'expected':/^PUBLIC_CLI_PLACEMENT_FAILED_V1:[A-Z_]{1,32}\s*$/.test(r.stdout)?'placement-failed':r.stdout?'other':'empty';
+    const failedLine=r.stdout.split(/\r?\n/).find(x=>/^PUBLIC_CLI_PLACEMENT_FAILED_V1:[A-Z_]{1,32}$/.test(x));
+    const diagLine=r.stdout.split(/\r?\n/).find(x=>/^PUBLIC_AC_JUNCTION_DIAG_V1:\{.*\}$/.test(x));
+    out.junctionStdoutClass=/^PUBLIC_CLI_JUNCTIONS_V1:2\/2\s*$/.test(r.stdout)?'expected':failedLine?'placement-failed':r.stdout?'other':'empty';
+    if(diagLine){try{out.junctionDiagnostic=JSON.parse(diagLine.slice('PUBLIC_AC_JUNCTION_DIAG_V1:'.length));}catch{}}
+
     out.junctionProbe=r.status===0&&r.stdout==='PUBLIC_CLI_JUNCTIONS_V1:2/2\n'&&r.stderr===''&&!r.error;
-    out.junctionError=r.error||(!out.junctionProbe?(r.stdout.trim().match(/^PUBLIC_CLI_PLACEMENT_FAILED_V1:([A-Z_]{1,32})$/)?.[1]||'unexpected-result'):null);
+    out.junctionError=r.error||(!out.junctionProbe?(failedLine?.match(/^PUBLIC_CLI_PLACEMENT_FAILED_V1:([A-Z_]{1,32})$/)?.[1]||'unexpected-result'):null);
    }catch(e){out.junctionError=code(e);}
    stage('junction-end');
   }
