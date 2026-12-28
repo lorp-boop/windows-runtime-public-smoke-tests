@@ -11,12 +11,12 @@ concurrency:
   cancel-in-progress: false
 jobs:
   synthetic:
-    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo public AppContainer startup diagnostic once'
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo public AppContainer Windows 2022 differential once'
     strategy:
       fail-fast: false
       matrix:
         mode: [system, node-version]
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 12
     steps:
       - name: Fetch only the public synthetic controller
