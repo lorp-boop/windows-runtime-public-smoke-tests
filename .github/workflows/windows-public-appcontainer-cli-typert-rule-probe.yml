@@ -1,4 +1,5 @@
 name: Public isolated AppContainer CLI Typert rule probe
+# Repeat the one-shot probe after correcting the shadowed local diagnostic binding.
 on:
   push:
     branches:
