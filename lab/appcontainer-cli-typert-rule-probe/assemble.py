@@ -234,8 +234,8 @@ def edit_leaf(text):
   done();
   begin('NARROW_PROBE');
   const run=new compiler.WorkspaceAnalyzer({root:workspace,faces:['host'],checkDiagnostics:false,rejectBuildOutputs:true});
-  const {witness,failure}=run.probePinnedReference();
-  writeDiagnostic(diagnosticTap.detailsOf(failure),witness);
+  const {witness:referenceWitness,failure}=run.probePinnedReference();
+  writeDiagnostic(diagnosticTap.detailsOf(failure),referenceWitness);
   emit({outcome:'STOPPED',code:'TY_RULE_PROBE_RECORDED'});
   process.exitCode=41;
 """.replace("PROTOCOL_SHA", PROTOCOL_SHA).replace("PROTOCOL", PROTOCOL) + text[finish:]
