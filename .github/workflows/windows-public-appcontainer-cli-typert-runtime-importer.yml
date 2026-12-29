@@ -1,0 +1,115 @@
+name: Public isolated AppContainer CLI Typert runtime importer confirmation
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/windows-public-appcontainer-cli-typert-runtime-importer.yml'
+permissions: {}
+concurrency:
+  group: public-windows-appcontainer-admission
+  cancel-in-progress: false
+jobs:
+  compile:
+    if: github.event_name == 'push' && github.repository == 'lorp-boop/windows-runtime-public-smoke-tests' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && github.event.head_commit.message == 'Collaudo public AppContainer CLI Typert runtime importer once'
+    permissions:
+      actions: read
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - name: Check out the exact public smoke commit anonymously
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or
+              $env:GITHUB_REPOSITORY -cne 'lorp-boop/windows-runtime-public-smoke-tests' -or
+              $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'Unexpected public checkout context' }
+          $checkout = Join-Path $env:RUNNER_TEMP 'cli-public-checkout'
+          $download = Join-Path $env:RUNNER_TEMP 'cli-public-lock-download'
+          if ((Test-Path -LiteralPath $checkout) -or (Test-Path -LiteralPath $download)) {
+            throw 'Temporary checkout or download path already exists'
+          }
+          $null = New-Item -ItemType Directory -Path $checkout
+          $git = (Get-Command git.exe -ErrorAction Stop).Source
+          foreach ($name in @(Get-ChildItem Env: | ForEach-Object Name)) {
+            if ($name -match '^(GIT_|GH_|GITHUB_TOKEN$|ACTIONS_RUNTIME_|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|NO_PROXY$)') {
+              Remove-Item -LiteralPath ('Env:'+$name) -ErrorAction Stop
+            }
+          }
+          $env:GIT_CONFIG_NOSYSTEM = '1'
+          $env:GIT_CONFIG_GLOBAL = 'NUL'
+          $env:GIT_TERMINAL_PROMPT = '0'
+          $env:GCM_INTERACTIVE = 'Never'
+          $settings = @('-c','credential.helper=','-c','core.hooksPath=NUL','-c','core.autocrlf=false',
+              '-c','http.followRedirects=false','-c','http.sslVerify=true','-C',$checkout)
+          function Git-Checked([string[]]$Arguments) {
+            $output = & $git @settings @Arguments
+            if ($LASTEXITCODE -ne 0) { throw 'Anonymous public checkout failed' }
+            return $output
+          }
+          Git-Checked @('init','--quiet','--template=') | Out-Null
+          $public = 'https://github.com/lorp-boop/windows-runtime-public-smoke-tests.git'
+          Git-Checked @('fetch','--quiet','--no-tags','--no-recurse-submodules','--depth=1',$public,$env:GITHUB_SHA) | Out-Null
+          if ((Git-Checked @('rev-parse','FETCH_HEAD')) -cne $env:GITHUB_SHA) { throw 'Public fetched commit mismatch' }
+          Git-Checked @('checkout','--quiet','--detach','FETCH_HEAD') | Out-Null
+          if ((Git-Checked @('rev-parse','HEAD')) -cne $env:GITHUB_SHA -or
+              (Git-Checked @('status','--porcelain','--untracked-files=no'))) { throw 'Public checkout mismatch' }
+      - name: Assemble the Typert-only payload with the pinned read-only controller
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ref = Join-Path $env:RUNNER_TEMP 'cli-public-checkout/lab/appcontainer-cli-compile'
+          $base = Join-Path $env:RUNNER_TEMP 'cli-public-checkout/lab/appcontainer-cli-alias'
+          $generation = Join-Path $env:RUNNER_TEMP 'cli-public-checkout/lab/appcontainer-cli-typert'
+          $adapter = Join-Path $env:RUNNER_TEMP 'cli-public-checkout/lab/appcontainer-cli-typert-diagnostic'
+          $probe = Join-Path $env:RUNNER_TEMP 'cli-public-checkout/lab/appcontainer-cli-typert-rule-probe'
+          $delta = Join-Path $env:RUNNER_TEMP 'cli-public-checkout/lab/typert-canonical-map/source-delta.py'
+          $importer = Join-Path $env:RUNNER_TEMP 'cli-public-checkout/lab/appcontainer-cli-typert-runtime-importer'
+          $lab = Join-Path $env:RUNNER_TEMP 'cli-public-typert-runtime-importer-controller-v1'
+          python -I -B -S (Join-Path $importer 'assemble.py') $ref $base $delta $generation $adapter $probe $importer $lab
+          if ($LASTEXITCODE -ne 0) { throw 'TYPERT_ASSEMBLY' }
+          foreach ($file in @('host.ps1','worker.ps1','prepare.ps1','verify-cleanup.ps1')) {
+            $tokens=$null; $errors=$null
+            $null=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $lab $file),[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { throw ('SYNTHETIC_AST:'+ $file + ':' + $errors.Count) }
+          }
+          Add-Type -Path (Join-Path $lab 'native.cs')
+          python -I -B -S -c 'import ast,sys; from pathlib import Path; ast.parse(Path(sys.argv[1]).read_text(encoding="utf-8"))' (Join-Path $lab 'host-layout.py')
+          if ($LASTEXITCODE -ne 0) { throw 'Trusted data verifier syntax failed' }
+          Write-Host 'PUBLIC_AC_COMPILE_CONTROLLER_V1:PASS'
+      - name: Download the single temporary public lock artifact
+        timeout-minutes: 3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: lorp-boop/windows-runtime-public-smoke-tests
+          run-id: '52404641725'
+          artifact-ids: '18096640919'
+          path: ${{ runner.temp }}/cli-public-lock-download
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Admit exact public inputs and assemble the data-only payload
+        shell: pwsh
+        timeout-minutes: 24
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lab = Join-Path $env:RUNNER_TEMP 'cli-public-checkout/lab/cli-source-compile'
+          $reviewed = Join-Path $lab 'reviewed'
+          $download = Join-Path $env:RUNNER_TEMP 'cli-public-lock-download'
+          $tools = Join-Path $env:RUNNER_TEMP 'cli-public-typert-runtime-importer-controller-v1'
+          python -I -B -S (Join-Path $tools 'host-data.py') refresh (Join-Path $lab 'staging.py') $reviewed $download
+          if ($LASTEXITCODE -ne 0) { throw 'Public input staging gate stopped' }
+      - name: Confirm one pinned type reference with the sealed runtime importer
+        id: appcontainer-compile
+        shell: pwsh
+        timeout-minutes: 55
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'cli-public-typert-runtime-importer-controller-v1/host.ps1')
+      - name: Independently verify removal of exact owned account, profile, desktop, rules and fixture
+        if: always() && steps.appcontainer-compile.outcome != 'skipped'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'cli-public-typert-runtime-importer-controller-v1/verify-cleanup.ps1')

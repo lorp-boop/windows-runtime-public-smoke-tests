@@ -1,0 +1,92 @@
+{
+  "schema": "typert-full-pnpm-alias-plan-v4",
+  "pinnedLayoutSha256": "03e56e0e6340ee08d2b3005cf2347873675a6032bc516c21bad99ce5a7b98966",
+  "pinnedPlacementSha256": "77ad08dbf9c43aba6980b79201dad0f0e9e795d4808428530f1415bb53e47697",
+  "physicalPlacements": 874,
+  "aliases": 3913,
+  "canonicalTopologySha256": "1b35a2ed450761b56c647746109eb87e215da5e43c0b32c1405c2520eb3d6374",
+  "edgeKinds": {
+    "snapshot->snapshot": 890,
+    "workspace->snapshot": 273,
+    "workspace->workspace": 2750
+  },
+  "peakFanIn": 393,
+  "omittedGitSymlinks": 13,
+  "artifactIdentitiesWithMultipleContexts": 0,
+  "maxWitnessHops": 4,
+  "maxWitnessRelativeCharacters": 196,
+  "witnesses": [
+    {
+      "label": "direct-registry",
+      "logical": "source/node_modules/typescript/package.json",
+      "physical": "placements/0438/node_modules/typescript/package.json",
+      "hops": [
+        "source/node_modules/typescript"
+      ],
+      "terminal": "REGULAR_EXPECTED"
+    },
+    {
+      "label": "same-registry-placement",
+      "logical": "source/packages/typert/generator/node_modules/typescript/package.json",
+      "physical": "placements/0438/node_modules/typescript/package.json",
+      "hops": [
+        "source/packages/typert/generator/node_modules/typescript"
+      ],
+      "terminal": "REGULAR_EXPECTED"
+    },
+    {
+      "label": "scoped-workspace",
+      "logical": "source/apps/cli/node_modules/@deepseek-ai/cordis/package.json",
+      "physical": "source/vendor/cordis/package.json",
+      "hops": [
+        "source/apps/cli/node_modules/@deepseek-ai/cordis"
+      ],
+      "terminal": "REGULAR_EXPECTED"
+    },
+    {
+      "label": "same-workspace-placement",
+      "logical": "source/packages/typert/generator/node_modules/@deepseek-ai/cordis/package.json",
+      "physical": "source/vendor/cordis/package.json",
+      "hops": [
+        "source/packages/typert/generator/node_modules/@deepseek-ai/cordis"
+      ],
+      "terminal": "REGULAR_EXPECTED"
+    },
+    {
+      "label": "mixed-three-hops",
+      "logical": "source/packages/typert/generator/node_modules/@jridgewell/gen-mapping/node_modules/@jridgewell/trace-mapping/node_modules/@jridgewell/resolve-uri/package.json",
+      "physical": "placements/0046/node_modules/@jridgewell/resolve-uri/package.json",
+      "hops": [
+        "source/packages/typert/generator/node_modules/@jridgewell/gen-mapping",
+        "placements/0045/node_modules/@jridgewell/gen-mapping/node_modules/@jridgewell/trace-mapping",
+        "placements/0048/node_modules/@jridgewell/trace-mapping/node_modules/@jridgewell/resolve-uri"
+      ],
+      "terminal": "REGULAR_EXPECTED"
+    },
+    {
+      "label": "mixed-four-hops",
+      "logical": "source/packages/experimental/client-ui-im-connector/node_modules/@deepseek-ai/dsh-im/node_modules/@deepseek-ai/cordis-plugin-im-markdown/node_modules/hast-util-raw/node_modules/parse5/package.json",
+      "physical": "placements/0358/node_modules/parse5/package.json",
+      "hops": [
+        "source/packages/experimental/client-ui-im-connector/node_modules/@deepseek-ai/dsh-im",
+        "source/packages/experimental/im/node_modules/@deepseek-ai/cordis-plugin-im-markdown",
+        "source/vendor/im/markdown/node_modules/hast-util-raw",
+        "placements/0234/node_modules/hast-util-raw/node_modules/parse5"
+      ],
+      "terminal": "REGULAR_EXPECTED"
+    },
+    {
+      "label": "missing-leaf-three-hops",
+      "logical": "source/packages/typert/generator/node_modules/@jridgewell/gen-mapping/node_modules/@jridgewell/trace-mapping/node_modules/@jridgewell/resolve-uri/fixture-canonical-proof-absent.json",
+      "physical": "placements/0046/node_modules/@jridgewell/resolve-uri/fixture-canonical-proof-absent.json",
+      "hops": [
+        "source/packages/typert/generator/node_modules/@jridgewell/gen-mapping",
+        "placements/0045/node_modules/@jridgewell/gen-mapping/node_modules/@jridgewell/trace-mapping",
+        "placements/0048/node_modules/@jridgewell/trace-mapping/node_modules/@jridgewell/resolve-uri"
+      ],
+      "terminal": "MISSING_TO_PROVE"
+    }
+  ],
+  "windowsIdentityEvidence": false,
+  "generatorExecuted": false
+}
